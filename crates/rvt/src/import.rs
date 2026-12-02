@@ -303,6 +303,10 @@ fn attached(cx: &mut Import, facts: &Facts) {
         let Some(id) = cx.walls.get(&r.id).copied() else { continue };
         let roof = r.refs.iter().filter_map(|v| u32::try_from(*v).ok()).find_map(|n| cx.roofs.get(&n).copied());
         let Some(roof) = roof else { continue };
+        if cx.curtain.contains(&r.id) {
+            cx.note("wall", r.id, "its curtain wall roof attachment is unsupported: it keeps its own height");
+            continue;
+        }
         let guid = cx.model.guid(roof);
         // The roof must leave it something: one whose underside over the wall's middle is below its base cuts it away, and such a
         // wall keeps its own box.

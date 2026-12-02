@@ -51,8 +51,8 @@ pub struct LayerLayout {
 /// The layer record layout of a release.
 pub fn layer_layout(release: u32) -> Option<LayerLayout> {
     match release {
-        // Revit 2015 to 2022 write 2023's records (rvt-rs RE-180, RE-181).
-        2015..=2023 => Some(LayerLayout { record_len: 29, function_at: 8, material_at: 16, deck_at: 20, wide_ids: false }),
+        // Revit 2012 to 2022 use the 2023 layout (rvt-rs RE-180, RE-181, RE-259).
+        2012..=2023 => Some(LayerLayout { record_len: 29, function_at: 8, material_at: 16, deck_at: 20, wide_ids: false }),
         2024 | 2025 => Some(LayerLayout { record_len: 37, function_at: 24, material_at: 8, deck_at: 16, wide_ids: true }),
         // 2026 adds a `u32` after the function, repeating it (RE-124); 2027 writes the same (RE-179).
         2026 | 2027 => Some(LayerLayout { record_len: 41, function_at: 24, material_at: 8, deck_at: 16, wide_ids: true }),
@@ -139,7 +139,7 @@ pub fn find_layers(data: &[u8], tag: [u8; 2], layout: LayerLayout, materials: &B
 pub struct WallOrientation {
     /// Revit's location-line setting, 0 to 5. The stored line is the wall's centreline whatever it is.
     pub location_line: u32,
-    /// A word of 0 to 2. Revit 2015 to 2020 do not write it, and it reads 0 there.
+    /// A word of 0 to 2. Revit 2012 to 2020 do not write it, and it reads 0 there.
     pub word: u32,
     /// Set puts the wall's exterior to the right of its location line's direction; clear, to the left.
     pub flip: bool,
@@ -147,7 +147,7 @@ pub struct WallOrientation {
 
 /// Whether a wall's data holds [`WallOrientation::word`] on a release.
 fn has_word(release: u32) -> bool {
-    !(2015..=2020).contains(&release)
+    !(2012..=2020).contains(&release)
 }
 
 /// A wall's orientation, from its data: none without the anchor or with values a wall does not take. The flip is one byte;

@@ -84,7 +84,11 @@ impl Schema {
     /// Reads the inflated, page-stripped `Formats/Latest`. Classes before a record that breaks the grammar are kept, and
     /// `stopped` says why reading ended there.
     pub fn parse(data: &[u8]) -> Schema {
-        let mut reader = Reader { data, next_tag: FIRST_TAG, classes: Vec::new() };
+        Self::parse_layout(data, true)
+    }
+
+    fn parse_layout(data: &[u8], has_guid_lists: bool) -> Schema {
+        let mut reader = Reader { data, next_tag: FIRST_TAG, classes: Vec::new(), has_guid_lists };
         let mut at = 0;
         let stopped = loop {
             if at + 2 > data.len() {
@@ -126,6 +130,7 @@ struct Reader<'a> {
     data: &'a [u8],
     next_tag: u16,
     classes: Vec<Class>,
+    has_guid_lists: bool,
 }
 
 impl Reader<'_> {
@@ -252,13 +257,14 @@ impl Reader<'_> {
             fields.push(Field { name, ty });
             p = end;
         }
-        let guids = Self::need(self.u32(p), "GUID count", p)? as usize;
-        p += 4;
-        p = guids
-            .checked_mul(16)
-            .and_then(|len| p.checked_add(len))
-            .filter(|end| *end <= self.data.len() && guids <= MAX_GUIDS)
-            .ok_or_else(|| format!("GUID count {guids} at {:#x}", p - 4))?;
+        if self.has_guid_lists {
+            let guids = Self::need(self.u32(p), "GUID count", p)? as usize;
+            p = guids
+                .checked_mul(16)
+                .and_then(|len| (p + 4).checked_add(len))
+                .filter(|end| *end <= self.data.len() && guids <= MAX_GUIDS)
+                .ok_or_else(|| format!("GUID count {guids} at {p:#x}"))?;
+        }
         self.classes.push(Class { tag, name, base, version, field_count, fields });
         Ok((tag, p))
     }
@@ -267,7 +273,10 @@ impl Reader<'_> {
 impl crate::Revit {
     /// Reads `Formats/Latest`. The schema may have stopped early ([`Schema::stopped`]); a stream with no class is an error.
     pub fn schema(&mut self) -> crate::Result<Schema> {
-        let schema = Schema::parse(&self.inflate("Formats/Latest")?.bytes);
+        let data = self.inflate("Formats/Latest")?.bytes;
+        // In Revit 2012 and 2013 the fields end each class; even the GUID count is absent.
+        let has_guid_lists = !self.basic_file_info().is_ok_and(|info| matches!(info.release, 2012 | 2013));
+        let schema = Schema::parse_layout(&data, has_guid_lists);
         if schema.classes.is_empty() {
             return Err(crate::Error::Format(format!(
                 "Formats/Latest holds no class the reader can read ({})",

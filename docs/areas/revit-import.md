@@ -1,5 +1,10 @@
 # Revit files and the Revit import
 
+Revit 2012, 2013 and 2014 projects can be opened through the desktop or with `bimcraft-cli run model.rvt`.
+Use `bimcraft-cli info model.rvt` to see the detected release, the inventory and any decoding error. The import report
+lists elements left out and geometry approximations. The checks for these releases used local projects and the
+[Autodesk Revit 2014 samples](https://help.autodesk.com/cloudhelp/2014/ENU/Revit/files/GUID-61EF2F22-3A1F-4317-B925-1E85F138BE88.htm).
+
 Moved from the root `CLAUDE.md`, word for word: the root keeps the rules and the map, and this file is read when the area is touched.
 
 - Revit files: Autodesk's files are never committed. Download sample projects into folders of their own outside the repo (the

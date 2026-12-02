@@ -43,8 +43,8 @@ pub const OST_LEVELS: i64 = -2_000_240;
 /// `OST_Grids`.
 pub const OST_GRIDS: i64 = -2_000_220;
 
-/// The kind Revit 2015 to 2018 write on a Level.
-const LEVEL_KIND_2015: u32 = 0xffff_ef6f;
+/// The older placement kind written on a Level.
+const LEGACY_LEVEL_KIND: u32 = 0xffff_ef6f;
 /// Level name blocks.
 const RUN_64: usize = 56;
 const RUN_32: usize = 28;
@@ -61,7 +61,7 @@ const NAME_AFTER_OWNER: usize = 0x47;
 const OBJECT_PREFIX: [u8; 4] = [1, 0, 0, 0];
 
 /// The releases the record forms are known for (rvt-rs's), of which 2023 to 2026 are checked here on sample files.
-pub const RELEASES: std::ops::RangeInclusive<u32> = 2015..=2027;
+pub const RELEASES: std::ops::RangeInclusive<u32> = 2012..=2027;
 
 /// One element: its ElementId, its `BuiltInCategory`, its class (the tag in the file's schema) and whether it is a placed
 /// instance. An element seen in several records is one element, placed if any of its records is.
@@ -351,13 +351,14 @@ fn levels_32(buf: &[u8], tags: &Tags, release: u32, ids: &[u32], include_grids: 
 }
 
 fn is_placed_level(kind: u32, release: u32) -> bool {
-    kind == KIND_PLACED || (release < 2019 && kind == LEVEL_KIND_2015)
+    kind == KIND_PLACED || (release < 2019 && kind == LEGACY_LEVEL_KIND)
 }
 
 /// Name and elevation blocks: an owner id, a run of `ff`, three bytes of padding, the name's length and its UTF-16, then the
 /// elevation marker and, [`ELEVATION_AFTER_MARKER`] bytes on, the elevation in feet, which appears again with the 24 bytes
 /// before it.
-fn blocks(buf: &[u8], tags: &Tags, ids: &[u32], wide_ids: bool, found: &mut Found) {
+fn blocks(buf: &[u8], tags: &Tags, ids: &[u32], release: u32, found: &mut Found) {
+    let wide_ids = release >= 2024;
     let (id_len, run_len) = if wide_ids { (8, RUN_64) } else { (4, RUN_32) };
     let run = vec![0xffu8; run_len];
     let finder = memchr::memmem::Finder::new(&run);
@@ -371,13 +372,13 @@ fn blocks(buf: &[u8], tags: &Tags, ids: &[u32], wide_ids: bool, found: &mut Foun
         while index < buf.len() && buf[index] == 0xff {
             index += 1;
         }
-        if let Some(block) = block_at(buf, tags, ids, start, id_len, run_len) {
+        if let Some(block) = block_at(buf, tags, ids, start, id_len, run_len, release) {
             found.blocks.push(block);
         }
     }
 }
 
-fn block_at(buf: &[u8], tags: &Tags, ids: &[u32], start: usize, id_len: usize, run_len: usize) -> Option<Block> {
+fn block_at(buf: &[u8], tags: &Tags, ids: &[u32], start: usize, id_len: usize, run_len: usize, release: u32) -> Option<Block> {
     let owner_at = start.checked_sub(id_len)?;
     let owner = if id_len == 4 { u64::from(u32_at(buf, owner_at)?) } else { u64_at(buf, owner_at)? };
     let id = u32::try_from(owner).ok().filter(|&id| declared(ids, id))?;
@@ -395,6 +396,10 @@ fn block_at(buf: &[u8], tags: &Tags, ids: &[u32], start: usize, id_len: usize, r
     let end = value.checked_add(chars * 2)?;
     let units: Vec<u16> = buf.get(value..end)?.as_chunks::<2>().0.iter().map(|p| u16::from_le_bytes(*p)).collect();
     let name = String::from_utf16(&units).ok().filter(|n| !n.chars().any(char::is_control))?;
+    if release == 2012 {
+        let elevation_feet = framed_plane_elevation(buf, end, tags.plane)?;
+        return Some(Block { id, name, elevation_feet, building_story: None });
+    }
     let marker = tags.elevation_marker();
     let window = buf.get(end..(end + ELEVATION_SEARCH).min(buf.len()))?;
     let at = end + memchr::memmem::find(window, &marker)? + ELEVATION_AFTER_MARKER;
@@ -403,6 +408,25 @@ fn block_at(buf: &[u8], tags: &Tags, ids: &[u32], start: usize, id_len: usize, r
     let later = buf.get(at + 8..(at + 8 + ELEVATION_SEARCH).min(buf.len()))?;
     memchr::memmem::find(later, copy)?;
     Some(Block { id, name, elevation_feet, building_story: building_story_after(buf, end, id_len == 8) })
+}
+
+/// Revit 2012 frames the Plane six bytes after the name. A null or tagged reference follows the Plane tag, then
+/// 16 bytes and two identical elevations 24 bytes apart (rvt-rs RE-260).
+fn framed_plane_elevation(buf: &[u8], name_end: usize, plane: u16) -> Option<f64> {
+    let frame = name_end + 6;
+    if u32_at(buf, frame) != Some(u32::MAX) || u16_at(buf, frame + 4) != Some(plane) {
+        return None;
+    }
+    let reference = frame + 6;
+    let width = match u32_at(buf, reference)? {
+        0 => 4,
+        u32::MAX if (12..0x8000).contains(&u16_at(buf, reference + 4)?) => 6,
+        _ => return None,
+    };
+    let at = reference + width + 16;
+    let feet = f64_at(buf, at)?;
+    let copy = f64_at(buf, at + 24)?;
+    (feet.is_finite() && feet.abs() <= MAX_ELEVATION_FEET && feet.to_bits() == copy.to_bits()).then_some(feet)
 }
 
 /// A level's Building Story setting: the byte after the first unset id and `00 01` past its name, a number (0 on most levels)
@@ -756,7 +780,7 @@ impl crate::Revit {
                 types_32(&buf, &tags, &ids, number, &mut |t| types.push(t));
                 levels_32(&buf, &tags, release, &ids, keep(OST_GRIDS), &mut found);
             }
-            blocks(&buf, &tags, &ids, wide, &mut found);
+            blocks(&buf, &tags, &ids, release, &mut found);
             drop(buf);
             records += found.records;
             owned.extend(found.owned);

@@ -229,8 +229,11 @@ pub struct Class<'a> {
 /// A page-stripped `Formats/Latest` in the grammar the reader knows: a zero `u16`, then each class (counted name, base
 /// reference, version, field count, the fields, no GUIDs). Tags run from 12 in definition order, inline bases included.
 pub fn schema(classes: &[Class]) -> Vec<u8> {
-    fn class(out: &mut Vec<u8>, c: &Class, next_tag: &mut u16) {
-        let tag = *next_tag;
+    schema_with_guid_lists(classes, true)
+}
+
+pub(crate) fn schema_with_guid_lists(classes: &[Class], has_guid_lists: bool) -> Vec<u8> {
+    fn class(out: &mut Vec<u8>, c: &Class, next_tag: &mut u16, has_guid_lists: bool) {
         *next_tag += 1;
         out.extend_from_slice(&(c.name.len() as u16).to_le_bytes());
         out.extend_from_slice(c.name.as_bytes());
@@ -238,11 +241,10 @@ pub fn schema(classes: &[Class]) -> Vec<u8> {
             Some(base) => {
                 out.extend_from_slice(&(0x8000 | *next_tag).to_le_bytes());
                 out.extend_from_slice(&0u16.to_le_bytes());
-                class(out, base, next_tag);
+                class(out, base, next_tag, has_guid_lists);
             }
             None => out.extend_from_slice(&0u16.to_le_bytes()),
         }
-        let _ = tag;
         out.extend_from_slice(&1u32.to_le_bytes());
         out.extend_from_slice(&(c.fields.len() as u32).to_le_bytes());
         for field in c.fields {
@@ -250,13 +252,15 @@ pub fn schema(classes: &[Class]) -> Vec<u8> {
             out.extend_from_slice(field.as_bytes());
             out.extend_from_slice(&5u32.to_le_bytes());
         }
-        out.extend_from_slice(&0u32.to_le_bytes());
+        if has_guid_lists {
+            out.extend_from_slice(&0u32.to_le_bytes());
+        }
     }
     let mut out = Vec::new();
     let mut next_tag = 12;
     for c in classes {
         out.extend_from_slice(&0u16.to_le_bytes());
-        class(&mut out, c, &mut next_tag);
+        class(&mut out, c, &mut next_tag, has_guid_lists);
     }
     out.extend_from_slice(&0u16.to_le_bytes());
     out

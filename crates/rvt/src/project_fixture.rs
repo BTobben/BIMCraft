@@ -271,7 +271,7 @@ impl Project {
             blocks.extend_from_slice(&u64::MAX.to_le_bytes());
         }
         for l in self.levels.iter().filter(|l| l.named) {
-            blocks.extend_from_slice(&name_block(l, self.wide()));
+            blocks.extend_from_slice(&name_block(l, self.release));
         }
         out.extend_from_slice(&blocks);
         out.extend_from_slice(&self.graphics);
@@ -357,6 +357,10 @@ impl Project {
 
     /// The container with these bytes as its partition (cut into the project's number of gzip members).
     pub fn file_from(&self, all: &[u8]) -> Vec<u8> {
+        self.file_from_with_schema(all, &Self::schema_bytes())
+    }
+
+    pub(crate) fn file_from_with_schema(&self, all: &[u8], schema: &[u8]) -> Vec<u8> {
         let cut = |k: usize| all.len() * k / self.members.max(1);
         let chunks: Vec<&[u8]> = (0..self.members.max(1)).map(|k| &all[cut(k)..cut(k + 1)]).collect();
         let basic = fixture::basic_file_info(&Basic { release: self.release, username: &self.saved_by, ..Basic::default() });
@@ -364,7 +368,7 @@ impl Project {
             ("BasicFileInfo", &basic),
             // Revit stores the large streams in pages (`fixture::paged`): the reader strips the page trailers of any stream of
             // this size, so a fixture past one page, which the compressor's output size decides, must carry them too.
-            ("Formats/Latest", &fixture::paged(&fixture::gzip(&Self::schema_bytes()))),
+            ("Formats/Latest", &fixture::paged(&fixture::gzip(schema))),
             ("Global/ElemTable", &fixture::paged(&fixture::global(&self.element_table()))),
             ("Partitions/21", &fixture::paged(&fixture::partition(&chunks))),
         ])
@@ -503,7 +507,8 @@ fn level32(l: &Lev) -> Vec<u8> {
 }
 
 /// The block that names a level and gives its elevation (twice, the second time with the 24 bytes before it).
-fn name_block(l: &Lev, wide: bool) -> Vec<u8> {
+fn name_block(l: &Lev, release: u32) -> Vec<u8> {
+    let wide = release >= 2024;
     let mut b = vec![0x11; 7];
     if let (true, Some(other)) = (wide, l.owner) {
         // The block of a level inside another element: its id, then eight `ff` and the owner's id where a project level has
@@ -523,6 +528,24 @@ fn name_block(l: &Lev, wide: bool) -> Vec<u8> {
     b.extend_from_slice(&[0, 0, 0]);
     b.extend_from_slice(&(l.name.encode_utf16().count() as u32).to_le_bytes());
     b.extend(l.name.encode_utf16().flat_map(u16::to_le_bytes));
+    if release == 2012 {
+        b.extend_from_slice(&[0x22; 6]);
+        b.extend_from_slice(&u32::MAX.to_le_bytes());
+        b.extend_from_slice(&PLANE.to_le_bytes());
+        if l.feet == 0.0 {
+            b.extend_from_slice(&0u32.to_le_bytes());
+        } else {
+            b.extend_from_slice(&u32::MAX.to_le_bytes());
+            b.extend_from_slice(&PLANE.to_le_bytes());
+        }
+        b.extend_from_slice(&[0x22; 16]);
+        b.extend_from_slice(&l.feet.to_le_bytes());
+        b.extend_from_slice(&[0x55; 16]);
+        let confirmation = if l.confirmed { l.feet } else { l.feet + 1.0 };
+        b.extend_from_slice(&confirmation.to_le_bytes());
+        b.extend_from_slice(&[0x66; 0x300]);
+        return b;
+    }
     if let Some(story) = l.story {
         // An unset id, `00 01`, a number, the level's id and the setting.
         b.extend_from_slice(&if wide { vec![0xff; 8] } else { vec![0xff; 4] });

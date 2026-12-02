@@ -196,6 +196,17 @@ Its README's legal claims were not copied and are not relied on.
 | Up to 2023, a partition's top-level element chain (`chain_32`) starts at byte 0 with a 12-byte header (`u32` ElementId, `u32` size, `u16` prologue constant, `u16` count), a body, and a 12-byte trailer whose last four bytes (`end + 8`) repeat the size; nested sub-records inside a top-level record's body inherit the enclosing record's `ElementId` | byte observation of workshared Revit 2020 files owned by the contributor (`CTL_S.rvt`, `CTL_A_TOWER.rvt`, `CTL_MEP_P-FP.rvt`, `CTL_MEP_E-HVAC.rvt`: internal engineering models we are entitled to open, not Autodesk's, not under NDA, never committed), extending rvt-rs `partition_element_records.rs` (RE-30, RE-35) to 32-bit partitions | `CTL_S.rvt` (`Partitions/1613`): record 0 at `0x0` (`id = 254868`, `size = 101` (`0x65`), `constant = 0x04c2`, trailer at `0x65` echoing `101` at `0x6d`), record 1 at `0x71` (`id = 2965268`, `size = 279` (`0x117`), `constant = 0x04c2`, trailer echoing `279` at `0x190`), record 2 at `0x194` (`id = 2965269`, `size = 195` (`0xc3`), trailer echoing `195` at `0x25f`); and synthetic 2015–2023 fixtures |
 | `OST_Grids` (`-2000220`, `DatumPlane`) records are box-less records sharing the same marker layout as `OST_Levels` (`-2000240`): category `-2000220` at `+0x12` and the 6-byte box-less marker (`ff ff ff ff` + `ElementParents` tag) at `+0x50` (2024+) or `+38` after the category (up to 2023) | byte observation of the contributor's models above saved in Revit 2027 (`CTL_S_2027_Upgraded.rvt` and its sibling discipline files); Autodesk's published `BuiltInCategory::OST_Grids = -2000220` | `CTL_S_2027_Upgraded.rvt` (`Partitions/1738`): first grid record frame at `0x4e3f3c` (`id = 4006185`), with `-2000220` at `0x4e3f4e` (`+0x12`) and marker `ff ff ff ff 10 06` at `0x4e3f8c` (`+0x50`), finding 15 grid records in all (a subsequent check against the open document's grid list only confirmed the finding the bytes gave) |
 
+### Revit 2012 to 2014
+
+Offsets in compressed streams below refer to the inflated, page-stripped bytes. The local projects were read in place.
+
+| Finding | Source and check |
+|---|---|
+| The UTF-16 `Revit Build` line can name the product edition before the year. Its outer parentheses can enclose a build with or without an architecture suffix. | Local Revit MEP 2013 project, `BasicFileInfo` offset `0x1c3`, and local Revit Architecture 2012 project, offset `0x350`. Autodesk's 2014 architectural and structural samples show builds without and with a suffix, respectively. |
+| Revit 2012 and 2013 end each class after its fields in `Formats/Latest`. Revit 2014 writes the per-class GUID list. | Local Revit 2012 and 2013 projects: the first inline base ends at `0x2e`, and the next top-level class starts after the separator at `0x38`. The schemas read to their ends (3,154 and 3,519 classes). Autodesk's 2014 architectural and structural samples read to the end with GUID lists (3,619 classes). See also [rvt-rs RE-259](https://github.com/DrunkOnJava/rvt-rs/pull/1076). |
+| These releases use the existing 32-bit element record layout, the 29-byte compound layer layout and a wall orientation without the extra word added in 2021. | rvt-rs [RE-259](https://github.com/DrunkOnJava/rvt-rs/pull/1076), commit `c72525b`. The element markers and boxes also decode in the local 2012 and 2013 models and the [Autodesk 2014 architecture and structure samples](https://help.autodesk.com/cloudhelp/2014/ENU/Revit/files/GUID-61EF2F22-3A1F-4317-B925-1E85F138BE88.htm). |
+| Revit 2012 levels use a framed Plane six bytes after the name, then a 4-byte null or 6-byte tagged reference slot, 16 bytes, and the same elevation twice 24 bytes apart. | rvt-rs [RE-260](https://github.com/DrunkOnJava/rvt-rs/pull/1077), commit `43c4c86`. Confirmed in a local Revit Architecture 2012 project's `Partitions/0`: the null slot after the Plane at `0x2cc7a5a` gives 0 ft at `0x2cc7a74`; the tagged slot after the Plane at `0x25c2702` gives 4 m at `0x25c271e`. |
+
 ### The stored-page constants, and where they come from
 
 `gzip.rs` has two numbers and a list: a stored page is 65,249 bytes, of which the first 64,896 are data and the last 353 a run
@@ -402,8 +413,8 @@ for every project, and is made on its own.
   another in 3D, or a coarse and a fine one, brings both in. Materials and what a symbol nests are not read (such an instance
   comes in as a box, saying why). A mirrored instance is read as a turn and a mirror, but no sample has one; a mesh reaching
   outside the box round the solids is taken to be none of them from one kind of light's alone.
-- Anything about releases other than the samples (2018, 2023 to 2026, and the two Snowdon Towers files of 2024), and nothing about
-  files that are not Autodesk's own sample projects. Releases 2015 to 2017, 2019 to 2022 and 2027 are decoded by the same rules and
+- Releases outside the local 2012 and 2013 projects and the Autodesk samples (2014, 2018, 2023 to 2026, and the two Snowdon
+  Towers files of 2024) have narrower coverage. Releases 2015 to 2017, 2019 to 2022 and 2027 are decoded by the same rules and
   tested only on synthetic files; the same goes for a linked model and a file that has passed through several saves. The three 2018
   samples (the two basic ones and the advanced architectural one, none workshared) come in through the readers made for 2023 and
   later, with their levels, walls, floors and columns (`autodesks_2018_samples_come_in_through_the_readers_made_for_2023`); they

@@ -86,6 +86,10 @@ fn a_wall_whose_record_names_a_roof_has_its_top_cut_by_it() {
         p.recs.push(Rec::new(id, WALLS).at([0.0, y - 0.4, 0.0, 20.0, y + 0.4, 10.0], &refs));
         p.data.push(crate::project_fixture::Block { id, payload: line_bytes(0.0, 20.0, [0.0, y, 0.0], [1.0, 0.0, 0.0]) });
     }
+    // A wall type with no layers and a panel naming it is imported as a curtain wall.
+    p.types.push(TypeRec::new(540, WALLS));
+    p.recs.push(Rec::new(112, WALLS).at([0.0, 6.9, 0.0, 20.0, 7.1, 10.0], &[10, 540, 112, 100]));
+    p.recs.push(Rec::new(113, -2_000_170).at([0.0, 6.9, 0.0, 2.0, 7.1, 8.0], &[112, 113]));
     let i = import(&p);
     let walls: Vec<&bimcraft_core::model::Wall> = i
         .model
@@ -102,6 +106,10 @@ fn a_wall_whose_record_names_a_roof_has_its_top_cut_by_it() {
     let top = i.model.top_z(attached);
     assert!((top - 9.0 * 304.8).abs() < 1.0, "cut by the roof at 9 ft, got {top}");
     assert!(under(1524.0).expect("the wall at 5 ft").attach_top.is_none());
+    let curtain = under(2133.6).expect("the curtain wall at 7 ft");
+    assert!(i.model.types.wall[&curtain.type_name].curtain.is_some());
+    assert!(curtain.attach_top.is_none());
+    assert!(i.skipped.iter().any(|s| s.contains("roof attachment") && s.contains("112")), "{:?}", i.skipped);
     assert!(i.skipped.iter().any(|s| s.contains("follows the roof it names") && s.contains("110")), "{:?}", i.skipped);
 }
 

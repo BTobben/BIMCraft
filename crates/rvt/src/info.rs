@@ -55,7 +55,7 @@ impl BasicFileInfo {
         let find = |key: &str| properties.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str()).filter(|v| !v.is_empty());
         let release = find("Format")
             .and_then(year)
-            .or_else(|| find("Revit Build").and_then(|v| v.split_once("Autodesk Revit ")).and_then(|(_, rest)| year(rest)))
+            .or_else(|| find("Revit Build").and_then(legacy_release))
             .ok_or_else(|| bad("names no release (no `Format` or `Revit Build` line with a year)"))?;
         let build = find("Build").map(str::to_string).or_else(|| find("Revit Build").and_then(legacy_build));
         let own = |key: &str| find(key).map(str::to_string);
@@ -89,11 +89,18 @@ fn year(text: &str) -> Option<u32> {
     (2000..=2100).contains(&year).then_some(year)
 }
 
-/// `Autodesk Revit 2016 (Build: 20150220_1515(x64))` gives `20150220_1515(x64)`.
+/// The legacy product name may include the edition before the release year.
+fn legacy_release(line: &str) -> Option<u32> {
+    let product = line.strip_prefix("Autodesk Revit ")?;
+    let release = ["Architecture ", "MEP ", "Structure "].into_iter().find_map(|edition| product.strip_prefix(edition)).unwrap_or(product);
+    year(release)
+}
+
+/// Remove the outer parentheses of the build field, keeping its architecture suffix if present.
 fn legacy_build(line: &str) -> Option<String> {
     let (_, rest) = line.split_once("(Build: ")?;
-    let build = rest.trim_end().trim_end_matches(')');
-    (!build.is_empty()).then(|| format!("{build}{}", if build.ends_with(')') { "" } else { "(x64)" }))
+    let build = rest.trim_end().strip_suffix(')')?.trim_end();
+    (!build.is_empty()).then(|| build.to_string())
 }
 
 /// The `Key: value` lines of the block, which starts at the first byte of `block`.

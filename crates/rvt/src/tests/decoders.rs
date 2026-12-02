@@ -60,7 +60,7 @@ fn materials() -> BTreeSet<u32> {
 #[test]
 fn layers_are_read_in_each_layout_and_only_where_every_record_is_one_a_type_can_have() {
     let tag = crate::project_fixture::REGIONS.to_le_bytes();
-    for release in [2019, 2023, 2024, 2025, 2026, 2027] {
+    for release in [2012, 2013, 2014, 2019, 2023, 2024, 2025, 2026, 2027] {
         let layout = layer_layout(release).unwrap();
         let read = |layers: &[(f64, Option<u32>, u32)]| find_layers(&layers_bytes(layers, release), tag, layout, &materials(), &ids());
         let got = read(&[(0.25, Some(50), 4), (0.0, None, 100), (0.5, Some(60), 1)]).unwrap();
@@ -81,7 +81,7 @@ fn layers_are_read_in_each_layout_and_only_where_every_record_is_one_a_type_can_
         // One bad layer spoils the list.
         assert!(read(&[(1.0, Some(50), 1), (1.0, Some(77), 1)]).is_none());
     }
-    assert!(layer_layout(2014).is_none() && layer_layout(2028).is_none());
+    assert!(layer_layout(2011).is_none() && layer_layout(2028).is_none());
     // The count may instead follow the type's name and a zero word, when no tag frames it.
     let layout = layer_layout(2024).unwrap();
     let mut data = vec![0x11u8; 3];
@@ -98,7 +98,7 @@ fn layers_are_read_in_each_layout_and_only_where_every_record_is_one_a_type_can_
 
 #[test]
 fn a_wall_orientation_is_its_line_setting_a_word_and_a_flip_that_are_in_range() {
-    for (release, word) in [(2019, false), (2023, true), (2024, true)] {
+    for (release, word) in [(2012, false), (2013, false), (2014, false), (2019, false), (2023, true), (2024, true)] {
         let o = wall_orientation(&orientation_bytes(3, 1, true, word), release).unwrap();
         assert_eq!((o.location_line, o.word, o.flip), (3, if word { 1 } else { 0 }, true), "Revit {release}");
         assert!(!wall_orientation(&orientation_bytes(5, 2, false, word), release).unwrap().flip);

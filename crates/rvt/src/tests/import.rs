@@ -27,6 +27,31 @@ fn levels_come_in_lowest_first_in_millimetres_and_the_model_checks_out() {
 }
 
 #[test]
+fn legacy_projects_import_their_levels_and_placed_walls() {
+    use crate::fixture::{Class, schema_with_guid_lists};
+
+    let classes = ["Outline", "ElementParents", "ElementHeader", "Plane", "CellList", "VerticalRegionsStructure"].map(|name| Class {
+        name,
+        fields: &[],
+        base: None,
+    });
+    for release in [2012, 2013, 2014] {
+        let schema = schema_with_guid_lists(&classes, release >= 2014);
+        let mut p = Project::new(release);
+        p.levels =
+            vec![Lev::new(10, "Ground", 0.0), Lev::new(11, "Upper", 10.0), Lev { confirmed: false, ..Lev::new(12, "Unconfirmed", 20.0) }];
+        p.recs = vec![Rec::new(100, -2_000_011).at([0.0, -0.5, 0.0, 20.0, 0.5, 10.0], &[10, 11])];
+        let file = p.file_from_with_schema(&p.partition_bytes(), &schema);
+        let imported = crate::import(&file, "house").unwrap();
+        assert_eq!(imported.schema, format!("Revit {release}"));
+        assert_eq!(level_list(&imported), [("Ground".into(), 0.0), ("Upper".into(), 3048.0)]);
+        assert!(imported.skipped.iter().any(|note| note.contains("1 level left out")));
+        assert!(imported.model.elements.values().any(|element| matches!(element, Element::Wall(_))));
+        assert!(imported.model.check().is_ok());
+    }
+}
+
+#[test]
 fn levels_that_share_a_name_are_told_apart_and_a_file_without_levels_gets_one() {
     let mut p = Project::new(2024);
     p.levels = vec![Lev::new(10, "Level", 0.0), Lev::new(11, "Level", 10.0), Lev::new(12, "Level", 20.0)];

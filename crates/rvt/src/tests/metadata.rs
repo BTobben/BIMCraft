@@ -39,6 +39,20 @@ fn basic_file_info_without_a_username_has_none_and_an_older_release_is_read_from
 }
 
 #[test]
+fn legacy_build_lines_include_the_revit_edition_and_only_the_architecture_written() {
+    for (product, release, build) in [
+        ("Autodesk Revit Architecture", 2012, "20110309_2315"),
+        ("Autodesk Revit MEP", 2013, "20120221_2030(x64)"),
+        ("Autodesk Revit Structure", 2013, "20120221_2030(x86)"),
+    ] {
+        let line = format!("Revit Build: {product} {release} (Build: {build})\r\n");
+        let bytes: Vec<u8> = line.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let info = crate::info::BasicFileInfo::parse(&bytes).unwrap();
+        assert_eq!((info.release, info.build.as_deref()), (release, Some(build)));
+    }
+}
+
+#[test]
 fn basic_file_info_that_is_not_what_revit_writes_is_an_error_that_says_so() {
     for bytes in [Vec::new(), vec![0u8; 100], b"just some text".to_vec(), noise(5000)] {
         let e = crate::info::BasicFileInfo::parse(&bytes).unwrap_err();
@@ -283,6 +297,26 @@ fn the_schema_is_read_from_formats_latest_in_a_container() {
     assert_eq!(r.schema().unwrap().tag("Level"), Some(12));
     let r = &mut Revit::from_bytes(container(&[("BasicFileInfo", BASIC)]), Limits::default()).unwrap();
     assert!(r.schema().unwrap_err().to_string().contains("Formats/Latest"));
+}
+
+#[test]
+fn legacy_schema_reads_inline_bases_without_guid_counts_and_keeps_the_following_tags() {
+    let base = Class { name: "Element", fields: &["m_id"], base: None };
+    let classes = [Class { name: "Wall", fields: &[], base: Some(&base) }, Class { name: "Plane", fields: &["m_origin"], base: None }];
+    for (release, has_guid_lists) in [(2012, false), (2013, false), (2014, true)] {
+        let basic = fixture::basic_file_info(&Basic { release, legacy: true, ..Basic::default() });
+        let bytes = fixture::schema_with_guid_lists(&classes, has_guid_lists);
+        let stream = gzip(&bytes);
+        let schema = Revit::from_bytes(container(&[("BasicFileInfo", &basic), ("Formats/Latest", &stream)]), Limits::default())
+            .unwrap()
+            .schema()
+            .unwrap();
+        assert_eq!(schema.stopped, None, "Revit {release}");
+        assert_eq!(schema.parsed_bytes, bytes.len());
+        assert_eq!(schema.by_tag(12).unwrap().base, Some(13));
+        assert_eq!(schema.by_tag(13).unwrap().fields[0].name, "m_id");
+        assert_eq!(schema.tag("Plane"), Some(14));
+    }
 }
 
 // ---------- real files ----------
