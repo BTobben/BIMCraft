@@ -133,11 +133,8 @@ pub fn basic_file_info(b: &Basic) -> Vec<u8> {
     if b.odd {
         out.push(1);
     }
-    let build_line = if b.legacy {
-        format!("Revit Build: Autodesk Revit {} (Build: {})", b.release, b.build)
-    } else {
-        format!("Format: {}", b.release)
-    };
+    let build_line =
+        if b.legacy { format!("Revit Build: Autodesk Revit {} (Build: {})", b.release, b.build) } else { format!("Format: {}", b.release) };
     let mut lines: Vec<Vec<u8>> =
         vec![wide("Worksharing: Not enabled"), wide(&format!("Username: {}", b.username)), wide("Central Model Path: "), wide(&build_line)];
     if !b.legacy {
