@@ -134,7 +134,7 @@ pub fn basic_file_info(b: &Basic) -> Vec<u8> {
         out.push(1);
     }
     let build_line = if b.legacy {
-        format!("Revit Build: Autodesk Revit {} (Build: {})", b.release, b.build.trim_end_matches("(x64)"))
+        format!("Revit Build: Autodesk Revit {} (Build: {})", b.release, b.build)
     } else {
         format!("Format: {}", b.release)
     };
