@@ -308,6 +308,7 @@ fn annotate(model: &mut Model, source: &mut RevitSource, view: &Value, sheet: Gu
         }
         let id = model.insert(Element::Text(Note {
             view: sheet,
+            ceiling: false,
             at,
             text: content.trim_end_matches(['\r', '\n']).replace("\r\n", "\n").replace('\r', "\n"),
             type_name,

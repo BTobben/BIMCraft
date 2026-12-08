@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use bimcraft_core::geom::P2;
 use bimcraft_core::graphics::Graphics;
 use bimcraft_core::ids::Guid;
-use bimcraft_core::model::{Element, Model, PlanView, Section, ViewRange, Viewport, paper};
+use bimcraft_core::model::{Element, Model, PlanView, Section, Sheet, ViewRange, Viewport};
 use bimcraft_core::revit_source::{Object, RevitSource};
 use bimcraft_core::texture::{MAX_IMAGES, Picture};
 use serde_json::Value;
@@ -60,7 +60,7 @@ pub fn place(model: &mut Model, source: &mut RevitSource, sheet: &Value) -> Resu
             .get(&view_id)
             .filter(|v| v.layout.as_ref().is_some_and(|layout| layout["reference"]["scale"].as_u64() == Some(1)));
         let view_guid = if let Some(legend) = legend.filter(|_| scale == 1.0) {
-            let Some(size) = model.sheet(legend.sheet).and_then(|sheet| paper(&sheet.size)) else { continue };
+            let Some(size) = model.sheet(legend.sheet).and_then(Sheet::paper) else { continue };
             if let Some([a, b]) = legend.layout.as_ref().and_then(|layout| outline(&layout["reference"])) {
                 placement = placement + size * 0.5 + P2(legend.origin_mm[0], legend.origin_mm[1]) - (a + b) * 0.5;
             }
@@ -84,8 +84,18 @@ pub fn place(model: &mut Model, source: &mut RevitSource, sheet: &Value) -> Resu
             retained += 1;
             continue;
         }
-        let guid =
-            insert(model, Element::Viewport(Viewport { sheet: page_guid, view: view_guid, at: placement, scale, follow_scale: false }));
+        let guid = insert(
+            model,
+            Element::Viewport(Viewport {
+                sheet: page_guid,
+                view: view_guid,
+                at: placement,
+                scale,
+                angle: 0.0,
+                follow_scale: false,
+                detail_number: None,
+            }),
+        );
         source.elements.insert(guid, identity(viewport, viewport_id, -2000510, "Viewports"));
         rectangles.push(rect);
         count += 1;
@@ -184,8 +194,11 @@ fn native(model: &Model, existing: &BTreeMap<u32, Guid>, name: String, scale: f6
             }
             Some(Element::Section(Section {
                 name,
+                type_name: None,
+                number: None,
                 start,
                 end,
+                near: None,
                 depth: Some(depth),
                 crop: Some([z0, top]),
                 reference: None,

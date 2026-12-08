@@ -255,7 +255,9 @@ fn sheet_list(model: &mut Model, source: &mut RevitSource, data: &Value, spec: &
             view,
             at: (lo + hi) * 0.5 - origin,
             scale: 1.0,
+            angle: 0.0,
             follow_scale: false,
+            detail_number: None,
         }));
         source.elements.insert(model.guid(id), source_object(instance, key, -2_000_510, "Schedule instances")?);
         placed += 1;

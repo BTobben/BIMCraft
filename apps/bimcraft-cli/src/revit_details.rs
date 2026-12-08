@@ -106,6 +106,7 @@ fn present(session: &mut Session, export: Export) -> Result<Value, String> {
             let style = install_style(&mut model, d.style.clone());
             let id = model.insert(Element::DetailLine(DetailLine {
                 view: sheet,
+                ceiling: false,
                 curve: d.curve.map(|p| p - origin),
                 style,
                 insulation: None,

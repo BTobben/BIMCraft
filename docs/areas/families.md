@@ -175,8 +175,10 @@ a row a formula drives is greyed with what it comes to; words and reporting para
 with T9's words, while a parameter's formula doesn't read (`formula_refusal`). Lock (T21) locks every dimension the parameter
 labels (their first segment's padlock), so a drag in a view can't change its value; it is greyed for a parameter that labels
 no dimension or that a formula works out. Apply and OK are refused, as "Constraints are not satisfied" (*Dimensions and
-constraints*), for a value a type's dimensions can't hold. Under the table: New and Edit Parameter (Parameter Properties: family or shared, picked from a shared parameters
-file by path; name, Type or Instance, reporting, kind, a family type's category, the group), Edit's rename walking the draft as
+constraints*), for a value a type's dimensions can't hold. Under the table: New and Edit Parameter (Parameter Properties: family or shared, picked from one of the project's
+loaded dictionaries (*Dictionaries* in [parameters](parameters.md)) or from a file by path, a `.bimparams`, `.xlsx` or `.csv`
+dictionary or a shared parameters `.txt`; a dictionary's parameter brings its name, kind and scope, and editing a shared
+parameter opens on the loaded dictionary that holds its GUID; name, Type or Instance, reporting, kind, a family type's category, the group), Edit's rename walking the draft as
 `Family::rename_parameter` does; Delete Parameter, the `family` command's `delete_parameter` on a private session holding the
 draft, so it is refused with the command's reason while a formula or a form uses it; Move Up and Move Down within a group and
 Ascending and Descending sorting each group, since `Family::parameters`' order is saved and is the order every list shows.
@@ -1484,7 +1486,9 @@ to the right of someone facing the wall), about z or the normal, so it turns wit
 goes up it. `component {…, host: {face: {element, face}}}` takes `at` [x, y] onto a floor's, a ceiling's or a roof's face
 and [x, y, z] onto a wall's side (its nearest point; [x, y] alone is refused there), `offset` along the face's normal;
 `edit_work_plane {ids, host: {face: …}}` puts components on one. Work Plane reads `Floor : Generic - 200mm : Top`, `elements`
-gives `host_element` and component schedules a Host field. IFC keeps the placement and writes no host relation (IFC4 has
+gives `host_element` and component schedules a Host field. Always Vertical is a component option: an annotation family is 2D
+and has no sloped host to stay upright on, so its row is shown greyed.
+IFC keeps the placement and writes no host relation (IFC4 has
 none for an element that fills nothing). FORMAT 18 holds this change: a build that reads up to 17 knows no `host`, and a file
 of 17 holds none.
 The desktop's Component tool offers Place on Face beside Place on Work Plane: in plan it places on the top of the highest
@@ -1634,11 +1638,15 @@ says an older build would leave both fields out of a file.
 - `version` replaces the definition but keeps compatible project parameter defaults and existing type values.
 - `version_and_values` replaces the definition and takes its defaults and matching type values from the file.
 
-Compatibility means the same case-sensitive parameter name, kind, Type/Instance setting and shared GUID (including both absent).
+Shared parameters match by GUID across a rename. Two ordinary parameters match by their case-sensitive name.
+Both parameters must have the same kind and Type/Instance setting.
 Reporting parameters never carry values over. Family Type parameters also require the same `of` category; their values remain
 null until nested-family support. Neither compatible version is driven by
 a formula. Incoming formulas always belong to the new definition. Project-only types remain, keeping compatible values;
-new parameters and types use the incoming values. Explicit instance overrides are never rewritten by a family reload.
+new parameters and types use the incoming values. Placed instances keep their explicit values under the new shared name,
+as do parameter associations on nested instances. A reload is refused if a held value would move to an incompatible
+parameter or its destination already holds another override. The project library entry keeps its id and GUID on a shared rename.
+`family/reload.rs` matches parameters and moves values for project and nested instances.
 Optional definition fields omitted from an explicit replacement are reset, rather than retained from the old definition.
 Parts keep identities through the existing `keep_parts` rule. Model validation refuses an incompatible reload atomically;
 the normal undo restores a successful reload. `dry_run` previews the change without writing it.
@@ -1773,6 +1781,9 @@ planes, components hosted on them or on faces (Place on Face), and where a compo
 - `family/views.rs`: a family's plans and elevations.
 - `family/sketch.rs`: forms' sketches. `family/handles.rs`: shape handles on a profile's edges.
 - `family/forms.rs`: Blend, Sweep and Swept Blend: their kinds, paths, vertex mapping and triangles.
+- `family/kernel.rs` defines `FormKernel`. Each backend receives the original form sketch and builds its solids in
+  family coordinates. The mesh backend keeps just the triangles of each void and spends the family's shared CSG budget
+  on the earlier solids it cuts. Adaptive families and project-view cuts call CSG separately.
 - `family/constraints.rs`: its dimensions, labels, locks and EQ, solved as a type flexes; `family/constraints/pivot.rs`,
   lines and planes that turn about a pivot; `family/constraints/turn.rs`, Align turning a plane or a line onto a reference that
   isn't parallel; `family/constraints/moving.rs`, what a drag moves together through them; `family/constraints/copying.rs`,
@@ -1808,3 +1819,31 @@ In `crates/ui-egui`, the Family Editor:
 - `editor/modify.rs`: the Modify panel's tools, in a plan, an elevation and a sketch.
 - `editor/measure.rs`: Measure and Create Similar.
 - `editor/clipboard.rs`: the family's Clipboard panel, Ctrl+C, Ctrl+X and Ctrl+V, Paste Aligned.
+
+## Pick New Host for an existing opening
+
+`pick_new_host {id, wall, offset}` changes an ordinary door or window's host and its insertion-point distance from the target
+wall's start, in millimetres (the opening centre while the family origin is at its datums). Both references accept an id or GUID. It delegates to `modify`; `Model::check` remains the
+single source of fit, overlap and family-parameter validation. One successful call adds one undo step. Refusal preserves
+the model and history. The element is never deleted/recreated: its id/GUID, mark, family/type, instance/project parameters,
+sill and hand/facing flags remain. Tags and references continue to name the same opening. Families evaluate against the
+new wall's thickness. Old/new wall cuts and their derived graphics follow the changed host reference.
+
+The integrated family-origin semantics apply unchanged: `offset`/`sill` place the family's origin; `opening_middle` derives
+the physical opening centre/bottom. A moved origin can give a valid door a negative stored sill. Rehosting keeps that sill,
+the family origin and both flips, so its physical height is preserved on equal-base hosts. It neither recentres the family
+nor settles an origin a second time. Mirrored and rotated targets use the existing placement transform.
+
+`rehost.rs` limits eligibility to unpinned, ungrouped ordinary openings with ordinary straight source/target walls on the
+same level and at the same `own_base` elevation (within 0.000001 mm). Curtain walls, panel replacement walls, curved, slanted or profiled walls,
+grouped source or target walls, and any Edit Group session are refused. The original wall is not a new host: use Move
+for same-wall changes. Different levels/bases are deferred rather than silently changing the sill datum. Existing policy
+permitting a head above the wall top is retained. Flips stay relative to the target wall's interior/exterior faces;
+reversing its axis may reverse the opening's world orientation. This is the agreed behavior, not a claim of native Revit parity.
+
+The desktop exposes this in plans only ([desktop](desktop.md)); CLI and MCP execute the same command. No saved fields or
+FORMAT change. `rehost_tests.rs` covers identity, parameters, flips, fit/refusal, group/curtain/curved controls, raised bases,
+read-only, history, save/open, tags/dimensions, family thickness and fresh/incremental geometry. Source-backed external
+family evaluators are not part of upstream main and need their own compatibility replay.
+Slanted and profiled walls are supported by the model but remain outside this tool's scope. Both source and target
+eligibility reject nonzero `slant` or a nonempty `profile`; tests verify atomic refusal and ordinary-wall controls.

@@ -5,10 +5,12 @@
 //! are a round duct's diameter twice. The run's section is those
 //! two, its width across and its height deep; a duct of one number twice is round. Its heights are the line's (the centre line's),
 //! its level the highest at or below its start. Where the section is turned about the line (a tray rolled on its side) the data
-//! says so elsewhere, which is not read. The system, the name of the type and the material are not read, and the notes say so.
+//! says so elsewhere, which is not read. The name of the type and the material are not read, and the notes say so; its system is
+//! read with the others' ([`crate::systems`]).
 //!
-//! Revit 2024 cable trays use a separate section layout. An element whose data holds no verified line and section is left
-//! out and listed.
+//! Revit 2024 cable trays use a separate section layout. When an element has no verified line and section in its data,
+//! it runs along the middle of what its graphics draw ([`crate::framing::centre_line`]), of the section it
+//! draws: round where it draws a cylinder. One whose graphics draw no straight run of one section is left out and listed.
 
 use std::collections::BTreeSet;
 
@@ -60,29 +62,41 @@ fn read(data: &[u8], bounds: [f64; 6], modern_tray: bool) -> Option<Read> {
     Some((a, b, (width, height)))
 }
 
+/// The ends of element `r`'s line, feet, its section, feet, and whether it is round and read from its graphics: from its data, else
+/// from what its graphics draw; or why not.
+fn line(g: &Gathered, r: &crate::records::Record, modern_tray: bool) -> Result<(Read, Option<bool>), String> {
+    let reason = "its line and section are not in the record";
+    if let Some(read) = g.data.get(&r.id).and_then(|copies| {
+        if modern_tray && let Some((section, _)) = newest(copies, |data| read(data, r.bbox, true)) {
+            return Some(section);
+        }
+        newest(copies, |data| read(data, r.bbox, false)).map(|(section, _)| section)
+    }) {
+        return Ok((read, None));
+    }
+    match crate::framing::centre_line(g, r) {
+        Ok(c) => Ok(((c.start, c.end, (c.width, c.depth)), Some(c.round))),
+        Err(why) if why == crate::generic::NO_GRAPHICS => Err(reason.to_string()),
+        Err(why) => Err(format!("{reason}, nor is its line read from its graphics: {why}")),
+    }
+}
+
 pub(crate) fn import(cx: &mut Import, f: &Facts, g: &Gathered) {
     for (category, run_category, label) in KINDS {
         for r in f.of_category(category) {
+            let mut drawn = false;
             let made = (|| -> Result<Run, String> {
-                let reason = "its line and section are not in the record";
-                let copies = g.data.get(&r.id).ok_or(reason)?;
                 let modern_tray = category == OST_CABLE_TRAYS && f.release == 2024;
-                let (a, b, (w, h)) = newest(copies, |data| {
-                    if modern_tray && let Some(section) = read(data, r.bbox, true) {
-                        return Some(section);
-                    }
-                    read(data, r.bbox, false)
-                })
-                .map(|(c, _)| c)
-                .ok_or(reason)?;
+                let ((a, b, (w, h)), graphics) = line(g, r, modern_tray)?;
+                drawn = graphics.is_some();
                 let source_level = modern_tray.then(|| crate::floors::level_of(r, &f.elevations, a[2])).flatten();
                 let (level, elevation) = match source_level.and_then(|id| Some((*cx.levels.get(&id)?, *f.elevations.get(&id)?))) {
                     Some(level) => level,
                     None => level_at(cx, f, a[2])?,
                 };
                 let (width, depth) = (micron(mm(w)), micron(mm(h)));
-                // A duct of one number twice is round.
-                let round = category == OST_DUCTS && (w - h).abs() < 1e-9;
+                // A duct of one number twice is round, and one whose graphics draw a cylinder.
+                let round = category == OST_DUCTS && graphics.unwrap_or((w - h).abs() < 1e-9);
                 let name = if round {
                     format!("Round duct {width:.1} mm")
                 } else if category == OST_DUCTS {
@@ -100,6 +114,7 @@ pub(crate) fn import(cx: &mut Import, f: &Facts, g: &Gathered) {
                 let offset = micron(mm(a[2]) - mm(elevation));
                 let end = micron(mm(b[2]) - mm(elevation));
                 Ok(Run {
+                    imported: None,
                     type_name,
                     level,
                     start: point(a[0], a[1]),
@@ -118,7 +133,13 @@ pub(crate) fn import(cx: &mut Import, f: &Facts, g: &Gathered) {
                     if let Some(element) = element {
                         let id = cx.model.insert(element);
                         cx.made(id, r.id, format!("{label} {}", r.id));
-                        cx.note(label, r.id, "its system, type name and material are not read, and it is not turned about its line");
+                        let note = if drawn {
+                            "comes in along the line its graphics draw, of the section they draw: its type name and material are not \
+                             read, and it is not turned about its line"
+                        } else {
+                            "its type name and material are not read, and it is not turned about its line"
+                        };
+                        cx.note(label, r.id, note);
                     }
                 }
                 Err(why) => cx.left_out(label, r.id, why.as_str()),

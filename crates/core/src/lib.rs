@@ -14,7 +14,10 @@ pub mod autosave;
 #[cfg(test)]
 mod autosave_tests;
 pub mod background_grid;
+#[cfg(test)]
+mod background_tests;
 pub mod bath;
+mod bcf;
 pub mod bima;
 pub mod bimc;
 pub mod bounds;
@@ -27,7 +30,12 @@ mod cad_tests;
 mod camera_view_tests;
 mod carrier_fill;
 #[cfg(test)]
+mod ceiling_plan_tests;
+#[cfg(test)]
 mod circuit_tests;
+mod clash;
+#[cfg(test)]
+mod clash_tests;
 pub mod classification;
 #[cfg(test)]
 mod classification_tests;
@@ -59,6 +67,8 @@ pub mod curtain;
 #[cfg(test)]
 mod curtain_grid_tests;
 #[cfg(test)]
+mod curtain_shape_tests;
+#[cfg(test)]
 mod curtain_tests;
 pub mod curves;
 pub mod demand;
@@ -80,6 +90,7 @@ pub mod electrical;
 #[cfg(test)]
 mod electrical_tests;
 pub mod elevation;
+pub mod elevation_types;
 pub mod engine;
 pub mod entrance;
 pub mod export;
@@ -136,6 +147,8 @@ mod font;
 mod formula_visibility_tests;
 pub mod framing;
 #[cfg(test)]
+mod framing_edit_tests;
+#[cfg(test)]
 mod framing_floor_hunt_tests;
 #[cfg(test)]
 mod framing_floor_output_tests;
@@ -164,6 +177,7 @@ pub mod graphics;
 pub mod grids;
 pub mod groups;
 pub mod handles;
+pub mod headings;
 #[cfg(test)]
 mod host_void_tests;
 pub mod hosting;
@@ -183,11 +197,16 @@ mod ifc_member_tests;
 #[cfg(test)]
 mod image_tests;
 pub mod import;
+pub mod imported;
+#[cfg(test)]
+mod imported_shape_tests;
 pub mod inquiry;
 pub mod insert;
 pub mod language;
 pub mod lenient;
 pub mod library;
+#[cfg(test)]
+mod lifecycle_tests;
 pub mod lines;
 pub mod link;
 #[cfg(test)]
@@ -195,6 +214,8 @@ mod link_dims_tests;
 #[cfg(test)]
 mod links_tests;
 pub mod loads;
+#[cfg(test)]
+mod macro_files_tests;
 pub mod massing;
 #[cfg(test)]
 mod material_tests;
@@ -240,6 +261,7 @@ mod publish_tests;
 pub mod quantities;
 #[cfg(test)]
 mod quantities_tests;
+pub mod railings;
 #[cfg(test)]
 mod raised_wall_room_tests;
 pub mod ral;
@@ -252,9 +274,15 @@ pub mod rebar_detail;
 mod rebar_detail_tests;
 #[cfg(test)]
 mod rebar_tests;
+pub mod rehost;
+#[cfg(test)]
+mod rehost_tests;
 pub mod reinforce;
 #[cfg(test)]
 mod reinforce_tests;
+pub mod relevel;
+#[cfg(test)]
+mod relevel_tests;
 pub mod render;
 #[cfg(test)]
 mod renovation_tests;
@@ -282,9 +310,13 @@ pub mod sample;
 pub mod scale;
 #[cfg(test)]
 mod scale_tests;
+#[cfg(test)]
+mod scene_memory_tests;
 pub mod schedule;
 #[cfg(test)]
 mod section_box_tests;
+#[cfg(test)]
+mod section_dimension_tests;
 pub mod selection;
 #[cfg(test)]
 mod shape_tests;
@@ -293,6 +325,7 @@ pub mod shared;
 mod shared_parameter_tests;
 pub mod shared_parameters;
 pub mod sheet;
+pub mod shortcuts;
 pub mod site;
 pub mod skeleton;
 pub mod sketch;
@@ -304,10 +337,12 @@ pub mod stairs;
 pub mod standards;
 pub mod step;
 pub mod storm;
-#[cfg(test)]
-mod stream_tests;
 pub mod styles;
 pub mod symbol_set;
+pub mod table;
+#[cfg(test)]
+mod table_tests;
+pub mod takeoff;
 pub mod text;
 pub mod texture;
 mod timber;
@@ -335,8 +370,6 @@ pub mod view_range;
 mod view_range_tests;
 #[cfg(test)]
 mod wall_mitre_tests;
-#[cfg(test)]
-mod wall_shape_tests;
 #[cfg(test)]
 mod wall_top_offset_tests;
 pub mod walls;
@@ -387,6 +420,8 @@ pub mod survey;
 #[cfg(test)]
 mod survey_tests;
 #[cfg(test)]
+mod takeoff_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod text_tests;
@@ -401,3 +436,4 @@ mod odt;
 #[cfg(test)]
 mod odt_tests;
 pub mod standard_colors;
+mod sun;

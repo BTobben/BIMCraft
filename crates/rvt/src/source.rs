@@ -342,7 +342,8 @@ fn project_in_plan(cx: &mut Import, f: &Facts, source_id: u32, geometry: &CurveG
     let Some((&level, _)) = matching.next().filter(|_| matching.next().is_none()) else { return false };
     let Some(&view) = cx.levels.get(&level) else { return false };
     let Some(style) = default_style(&cx.model.line_styles, cx.model.language) else { return false };
-    let line = DetailLine { view, curve, style: style.clone(), insulation: None, centre_mark: false, cloud: None, revision: None };
+    let line =
+        DetailLine { view, ceiling: false, curve, style: style.clone(), insulation: None, centre_mark: false, cloud: None, revision: None };
     if line.check("Revit model curve").is_err() {
         return false;
     }

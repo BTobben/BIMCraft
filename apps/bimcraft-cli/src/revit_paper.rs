@@ -185,6 +185,7 @@ pub fn detail_item(model: &mut Model, symbol: &Value, sheet: Guid, origin: P2) -
         if DetailLine::check_curve(&curve, "Revit detail item").is_ok() {
             elements.push(Element::DetailLine(DetailLine {
                 view: Guid::default(),
+                ceiling: false,
                 curve,
                 style: line_style,
                 insulation: None,
@@ -221,6 +222,7 @@ pub fn detail_item(model: &mut Model, symbol: &Value, sheet: Guid, origin: P2) -
         });
         elements.push(Element::FilledRegion(FilledRegion {
             view: Guid::default(),
+            ceiling: false,
             type_name,
             line_style: None,
             sketch,

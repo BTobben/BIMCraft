@@ -72,6 +72,7 @@ pub fn present(session: &mut Session) -> Result<Value, String> {
             let style = install_style(&mut model, line.style);
             let id = model.insert(Element::DetailLine(DetailLine {
                 view: sheet,
+                ceiling: false,
                 curve: line.curve.map(|point| point - origin),
                 style,
                 insulation: None,
