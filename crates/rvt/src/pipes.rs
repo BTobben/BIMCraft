@@ -95,7 +95,7 @@ pub(crate) fn import(cx: &mut Import, f: &Facts, g: &Gathered) {
         match made {
             Ok(run) => {
                 let id = cx.model.insert(Element::Pipe(run));
-                cx.from.insert(id, format!("Pipe {}", r.id));
+                cx.made(id, r.id, format!("Pipe {}", r.id));
                 cx.note(
                     "pipe",
                     r.id,

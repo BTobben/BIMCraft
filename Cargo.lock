@@ -516,6 +516,7 @@ dependencies = [
  "bimcraft-pyaddins",
  "bimcraft-rvt",
  "cap",
+ "serde",
  "serde_json",
  "sysinfo",
  "tempfile",
@@ -613,7 +614,9 @@ dependencies = [
  "cfb",
  "flate2",
  "memchr",
+ "ring",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

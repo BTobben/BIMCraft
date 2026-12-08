@@ -1111,7 +1111,10 @@ pub(crate) fn fills(tris: &[[P3; 3]], marks: &[P3], tight: &[f64; 6]) -> bool {
 fn boxes(tree: &Tree, layouts: &Layouts) -> Step<([f64; 6], [f64; 6])> {
     let root = tree.objects.values().next().ok_or("the tree is empty")?;
     let whole = bounds(layouts.get(root, "m_bBox")).ok_or("its graphics give no box")?;
-    let tight = bounds(layouts.get(root, "m_tightbBox")).ok_or("its graphics give no box round their solids")?;
+    let tight = match layouts.get(root, "m_tightbBox") {
+        None if layouts.legacy_graphics => whole,
+        value => bounds(value).ok_or("its graphics give no box round their solids")?,
+    };
     Ok((whole, tight))
 }
 

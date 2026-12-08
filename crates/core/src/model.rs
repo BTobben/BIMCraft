@@ -1890,6 +1890,9 @@ pub struct Schedule {
     pub sort: Vec<crate::schedule::Sort>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub grouped: bool,
+    /// Optional paper dimensions for schedules placed on a sheet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paper: Option<crate::schedule::Paper>,
 }
 
 impl Schedule {
@@ -2771,6 +2774,22 @@ pub struct Sheet {
     /// Its values of its title block's sheet fields (and of an automatic field it gives one to), by uppercase key.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub fields: BTreeMap<String, String>,
+    /// Raster graphics placed directly on the paper in millimetres.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pictures: Vec<SheetPicture>,
+    /// Project parameters for this sheet, independently of its current title block.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SheetPicture {
+    pub picture: String,
+    /// Bottom-left and top-right corners in paper coordinates.
+    pub bounds: [P2; 2],
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub front: bool,
 }
 
 impl Sheet {
@@ -3132,6 +3151,7 @@ impl Element {
             | Element::Stair(Stair { params, .. })
             | Element::Ramp(Ramp { params, .. })
             | Element::Railing(Railing { params, .. })
+            | Element::Sheet(Sheet { params, .. })
             | Element::ProjectInfo(crate::project_info::ProjectInfo { params, .. }) => Some(params),
             _ => None,
         }
@@ -3157,6 +3177,7 @@ impl Element {
             | Element::Stair(Stair { params, .. })
             | Element::Ramp(Ramp { params, .. })
             | Element::Railing(Railing { params, .. })
+            | Element::Sheet(Sheet { params, .. })
             | Element::ProjectInfo(crate::project_info::ProjectInfo { params, .. }) => Some(params),
             _ => None,
         }
@@ -4338,7 +4359,7 @@ pub struct Classification {
 pub const MAX_PROJECT_PARAMETERS: usize = 4096;
 
 /// The categories project parameters are for.
-pub const PARAMETER_CATEGORIES: [&str; 28] = [
+pub const PARAMETER_CATEGORIES: [&str; 29] = [
     "wall",
     "floor",
     "ceiling",
@@ -4367,6 +4388,7 @@ pub const PARAMETER_CATEGORIES: [&str; 28] = [
     "cable",
     "project",
     "material",
+    "sheet",
 ];
 
 impl ProjectParameter {
@@ -4599,6 +4621,9 @@ pub struct Model {
     /// What the files imported call categories, each to one of ours or, none, left out: asked once.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub parameter_map: BTreeMap<String, Option<String>>,
+    /// Source data captured when the project was imported from Revit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revit_source: Option<Shared<crate::revit_source::RevitSource>>,
     /// The classification tables it holds and the parameters they fill ([`crate::classification`]).
     #[serde(default, skip_serializing_if = "crate::classification::Classification::is_empty")]
     pub classification: crate::classification::Classification,
@@ -4830,6 +4855,7 @@ impl Model {
             dictionaries: BTreeMap::new(),
             classification: Default::default(),
             parameter_map: BTreeMap::new(),
+            revit_source: None,
             view_filters: BTreeMap::new(),
             view_templates: graphics::starter_templates(language),
             phases: phasing::phases(language),
@@ -8090,7 +8116,8 @@ impl Model {
     /// The name of view `id`: a level's plan, a section, an elevation, a schedule or a 3D view;
     /// none for another element.
     pub fn view_name(&self, id: impl Key) -> Option<&str> {
-        match self.elements.get(id) {
+        let guid = self.elements.guid(id)?;
+        match self.elements.get(guid) {
             Some(Element::Level(l)) => Some(&l.name),
             Some(Element::Section(v) | Element::Elevation(v)) => Some(&v.name),
             Some(Element::Schedule(sc)) => Some(&sc.name),
@@ -8099,6 +8126,7 @@ impl Model {
             Some(Element::View3D(v)) => Some(&v.name),
             Some(Element::PlanView(v)) => Some(&v.name),
             Some(Element::DetailView(v)) => Some(&v.name),
+            Some(Element::Sheet(v)) if self.is_revit_legend(guid) => Some(&v.name),
             _ => None,
         }
     }
@@ -8111,6 +8139,7 @@ impl Model {
         for cat in ["planview", "section", "elevation", "detail", "schedule", "panelschedule", "rebardetail", "view3d"] {
             ids.extend(lookup.rare(cat));
         }
+        ids.extend(lookup.rare("sheet").filter(|id| self.is_revit_legend(*id)));
         ids
     }
 
@@ -9232,7 +9261,7 @@ impl Model {
                 if r.sketch.is_empty() {
                     return Err(format!("{who}: a region's sketch has no lines; it needs a loop of them (a circle is one)"));
                 }
-                if let Err(problems) = crate::sketch::solve(&r.sketch) {
+                if let Err(problems) = crate::fills::region_profile(&r.sketch) {
                     let said = crate::sketch::say(&problems, &crate::sketch::namer(&r.sketch));
                     return Err(format!("{who}: its sketch doesn't close into loops: {said}"));
                 }
@@ -11409,6 +11438,18 @@ impl Model {
                         sh.size
                     ));
                 };
+                if sh.pictures.len() > MAX_IMAGES {
+                    return Err(format!("{who}: a sheet holds up to {MAX_IMAGES} pictures"));
+                }
+                for p in &sh.pictures {
+                    let [P2(x0, y0), P2(x1, y1)] = p.bounds;
+                    if !self.images.contains_key(&p.picture) {
+                        return Err(format!("{who}: the project does not hold picture `{}`", p.picture));
+                    }
+                    if !(x0 >= 0.0 && y0 >= 0.0 && x0 < x1 && y0 < y1 && x1 <= width + 1e-6 && y1 <= height + 1e-6) {
+                        return Err(format!("{who}: picture `{}` must lie within its paper", p.picture));
+                    }
+                }
                 if let Some((tb_name, [_, hi])) = self.title_block_of(sh).and_then(|(n, tb)| tb.drawing_area.map(|a| (n, a)))
                     && (hi.0 > width || hi.1 > height)
                 {
@@ -11457,6 +11498,9 @@ impl Model {
                 if self.sheet(v.sheet).is_none() {
                     return Err(format!("{who}: {} {} isn't a sheet", self.cat(v.sheet), self.shown(v.sheet)));
                 }
+                if self.is_revit_legend(v.sheet) {
+                    return Err(format!("{who}: a legend cannot contain viewports"));
+                }
                 let name = self.view_name(v.view).ok_or(format!(
                     "{who}: {} {} isn't a plan, a section, an elevation, a schedule or a 3D view",
                     self.cat(v.view),
@@ -11466,7 +11510,12 @@ impl Model {
                 if !(v.scale.is_finite() && (1.0..=100_000.0).contains(&v.scale)) {
                     return Err(format!("{who}: scale 1 : {} isn't between 1 : 1 and 1 : 100000", v.scale));
                 }
-                if let Some(other) = placed.insert(v.view, v.sheet) {
+                if self.is_revit_legend(v.view) && v.scale != 1.0 {
+                    return Err(format!("{who}: a paper-space legend is placed at 1 : 1"));
+                }
+                if !self.is_revit_legend(v.view)
+                    && let Some(other) = placed.insert(v.view, v.sheet)
+                {
                     let number = self.sheet(other).map_or("", |s| s.number.as_str());
                     return Err(format!("{who}: {name} is on sheet {number} already; a view goes on one sheet"));
                 }
@@ -11568,6 +11617,7 @@ impl Model {
             parameters,
             dictionaries,
             parameter_map,
+            revit_source,
             view_filters,
             view_templates,
             phases,
@@ -11629,6 +11679,7 @@ impl Model {
             && *parameters == o.parameters
             && *dictionaries == o.dictionaries
             && *parameter_map == o.parameter_map
+            && *revit_source == o.revit_source
             && *view_filters == o.view_filters
             && *view_templates == o.view_templates
             && *phases == o.phases

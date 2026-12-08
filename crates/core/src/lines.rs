@@ -323,9 +323,20 @@ pub const MAX_INSULATION: f64 = 10_000.0;
 pub const BULGE: f64 = 0.5;
 
 impl DetailLine {
+    /// Small circles on paper can be legible even when their radius is below the model's length tolerance.
+    pub fn check_curve(curve: &Curve, who: &str) -> Result<(), String> {
+        if matches!(curve, Curve::Circle { radius, .. } if *radius > 0.0 && *radius <= crate::model::TOL)
+            && curve.in_range()
+            && curve.length() > crate::model::TOL
+        {
+            return Ok(());
+        }
+        curve.check(who)
+    }
+
     /// An error saying what to fix, unless its curve is one (see [`Curve::check`]) and its insulation, if any, a width.
     pub fn check(&self, who: &str) -> Result<(), String> {
-        self.curve.check(who)?;
+        Self::check_curve(&self.curve, who)?;
         match self.insulation {
             Some(w) if !(w.is_finite() && w > crate::model::TOL && w <= MAX_INSULATION) => {
                 Err(format!("{who}: its insulation is {w} mm wide; it's more than 1 mm and at most {MAX_INSULATION}"))

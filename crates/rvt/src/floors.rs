@@ -363,7 +363,7 @@ pub(crate) fn import(cx: &mut Import, f: &Facts, g: &Gathered) {
                         pattern_angle: 0.0,
                     };
                     let id = cx.model.insert(Element::Floor(floor));
-                    cx.from.insert(id, format!("Floor {}", r.id));
+                    cx.made(id, r.id, format!("Floor {}", r.id));
                 }
             }
             Err(why) => cx.left_out("floor", r.id, &why),
@@ -400,7 +400,7 @@ pub(crate) fn import(cx: &mut Import, f: &Facts, g: &Gathered) {
                         sketch: Vec::new(),
                     };
                     let id = cx.model.insert(Element::Ceiling(ceiling));
-                    cx.from.insert(id, format!("Ceiling {}", r.id));
+                    cx.made(id, r.id, format!("Ceiling {}", r.id));
                 }
             }
             Err(why) => cx.left_out("ceiling", r.id, &why),

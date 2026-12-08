@@ -5,6 +5,123 @@ Use `bimcraft-cli info model.rvt` to see the detected release, the inventory and
 lists elements left out and geometry approximations. The checks for these releases used local projects and the
 [Autodesk Revit 2014 samples](https://help.autodesk.com/cloudhelp/2014/ENU/Revit/files/GUID-61EF2F22-3A1F-4317-B925-1E85F138BE88.htm).
 
+The basic inventory can scan partitions above the regular stored-stream cap in bounded windows. It decompresses the
+partition into a temporary file and indexes the leading record chain to retain ownership and absolute record offsets
+across window boundaries. The temporary file is discarded after the scan. Use `bimcraft-cli info model.rvt --partition
+Partitions/0` to check the gzip members directly without a temporary file. The full geometry and detailed inventory
+passes still need the contiguous partition bytes.
+
+Use **bimcraft-cli source FILE** to inspect the Revit source records of an RVT or of the BIMCraft project saved from it.
+Each imported element is joined to its original record by its BIMCraft GUID. Instance parameter values stay with the
+element, and decoded type values are stored once per source type. The document GUID is kept where present and the SHA-256
+identifies the exact imported revision. A source field is absent if it could not be established.
+
+Run `bimcraft-cli import-revit host.rvt references.json host.bimc` to apply the available exports in one import.
+List the exports in a JSON manifest. Each entry is optional and its path can be relative to the manifest.
+
+```json
+{
+  "reference": "properties.json",
+  "details": "details.json",
+  "legend_layouts": ["legend-layout.json"],
+  "sheets": "sheets-vectors.json",
+  "project_semantics": "project-semantics.json",
+  "links": "bound-links.json"
+}
+```
+
+The command recovers editable details and verified legend vectors before it places them on sheets. It then imports live
+schedules and model links. Relative BIMCraft companion paths inside the link bindings are resolved beside the output
+project. The JSON result includes the initial RVT import report and each export's result. The command saves the project
+after the selected exports succeed. A reference from another host revision or a failed companion binding stops the save.
+Unbound link instances are listed in the result.
+
+A Revit API JSON export can enrich that source catalogue with
+`bimcraft-cli run model.bimc --revit-reference reference.json --save enriched.bimc`.
+The reference must identify the exact original RVT by SHA-256 and name its release. Records are joined by ElementId and their
+UniqueIds checked for consistency. The source catalogue retains the API's instance and type parameter records, including raw
+values, storage types, specification IDs and units where the API supplies them. A missing line style is filled when the API
+confirms the source plane, owner view and line endpoints.
+
+Use `bimcraft-cli run enriched.bimc --revit-drawings --save drawings.bimc` to turn verified legend vectors into
+editable sheet annotations at 1:1. The source catalogue links the sheet to the Revit view and records the sheet origin in
+the sketch plane. The drawing step preserves solid line colours and pen numbers from the API and applies them to imported
+model lines that still use the default style. A repeated run keeps sheets and editable annotation that already exist.
+If the source curves of a legend cannot be verified together, the command reports their IDs and leaves that legend for a later run.
+For raster images, run [legend_layout.py](../../tools/revit-crosscheck/legend_layout.py) in a Dynamo CPython 3 node
+in Revit 2024. Supply the Revit legend's ElementId, the original RVT's release and the JSON export path, in that order.
+Keep the RVT on disk at its original revision while exporting. Then run
+`bimcraft-cli run drawings.bimc --revit-legend-layout layout.json --save with-images.bimc`.
+The layout step checks the RVT hash and release, and places axis-aligned pictures on the verified 1:1 legend using the
+positions and drawing layers supplied by Revit. It may extend the paper to hold the pictures. Vectors stay in their
+original source positions. The export records any matching Revit sheet viewports for inspection; the layout step attaches
+the images to the standalone BIMCraft legend sheet. Keep layout JSON and project files with the user's own data.
+
+For detail curves whose geometry could not be decoded from the RVT, first save a BIMCraft import and export its scope with
+`bimcraft-cli source model.bimc > scope.json`. Run [detail_reference.py](../../tools/revit-crosscheck/detail_reference.py)
+in a Dynamo CPython 3 node in Revit. Supply the original RVT path, the scope JSON path and the output JSON path, in that order.
+The export uses the active original document or a detached working copy of the exact source revision.
+Apply it with `bimcraft-cli run model.bimc --revit-detail-reference detail.json --save recovered.bimc`.
+The command recovers straight details and full circles with solid styles on 1:1 XY legends and sheets. Each source view gets
+a standalone BIMCraft sheet with editable details. The project's Revit source data retains the original coordinates and IDs.
+
+For the drawings issued on paper, run [sheet_reference.py](../../tools/revit-crosscheck/sheet_reference.py) in a Dynamo
+CPython 3 node in Revit. Supply the original RVT path, an empty export directory and `True` as the third input for native paper
+graphics. The export includes sheet and viewport identity, title block values, legend notes and vector PDFs for the printable
+sheets. Run `python tools/revit-crosscheck/paper_vectors.py export/sheets.json` with pdfplumber and Pillow available.
+Apply it with `bimcraft-cli run model.bimc --revit-sheet-reference export/sheets-vectors.json --save with-sheets.bimc`.
+Apply detail recovery first for editable legend lines. The import can also enrich a project previously imported with
+`sheets.json`.
+
+The importer converts supported plans and sections to live model viewports, and places paper-space legends as reusable
+1:1 viewports. The browser lists legends independently and under the relevant sheets. Legend notes and detail group
+instances remain editable at the source legend. The detail group library offers reusable copies of the symbol shapes.
+Sheet frames and title graphics are native title block templates. Exact matches to source parameter values become editable
+title block fields, and source logo images are kept as separate images. Rounded PDF curves are approximated with short
+segments. A title drawing can contain graphical copies of paper content such as schedules. Sheets that cannot be registered
+to their exported paper and symbol graphics that are absent from the source can retain the legacy reference.
+
+Export project semantics with [project_semantics.py](../../tools/revit-crosscheck/project_semantics.py) in a Dynamo CPython 3
+node in Revit. Supply the original RVT path and the output JSON path. The optional third input selects export of formulas
+from editable furniture, detail component and generic annotation families and defaults to `True`. Apply the export after
+importing the sheets with `bimcraft-cli run with-sheets.bimc --revit-project-semantics semantics.json --save live-sheets.bimc`.
+The import checks the original RVT hash and joins objects by source ElementId.
+
+Supported Revit sheet lists become native BIMCraft schedules with source columns, filters and sorting. Their rows are
+evaluated from the current BIMCraft sheets and sheet properties. On the paper, each schedule is a viewport. From the sheet
+or project browser, open its table to inspect the live rows. Unsupported schedule fields, decorated groups and split or
+repeated placements are reported. Named orthographic 3D views with inactive section boxes carry over their viewing direction and
+frame the BIMCraft model. Original family formula expressions are available in the source catalogue and in the Inspector
+where an object's Revit type is known. Revit constraints and formula-driven geometry require a separate translation.
+
+For a calculation with known inputs, run
+`bimcraft-cli source model.bimc --formulas 1906003 '{"Annotation Offset":25,"Annotation Offset RL":-150}'`.
+The command evaluates retained numeric formulas for the given Revit type using BIMCraft's family expression engine, and
+returns each value or its error. Inputs are explicit numbers in BIMCraft units, such as millimetres for length or degrees
+for angles. The calculation does not write parameters or drive imported geometry.
+
+For model links, run [link_reference.py](../../tools/revit-crosscheck/link_reference.py) in a Dynamo CPython 3 node in Revit.
+Supply the original host RVT path, the directory of candidate RVT files and the output JSON path. The export records the
+host revision hash, cloud or local reference paths and each instance's transform in the host's internal coordinates.
+Convert the selected companion RVTs into `.bimc` models. In the export, add a `targetModels` object keyed by Revit link type
+ElementId. Each entry has `path` (relative to the host BIMCraft project, or absolute) and `sourceSha256` (the companion RVT
+revision retained by the BIMCraft import). Run `bimcraft-cli run host.bimc --revit-link-reference links.json --save linked.bimc`.
+Keep the companion files alongside the host when using relative paths.
+
+The host and companion revisions are checked before accepting placements. Explicit bindings are required for cloud paths,
+local references and renamed files alike. The report lists unbound types and their instance ElementIds. Each imported link
+remains an external model reference with the Revit instance ElementId and UniqueId. The file is reused for additional placements.
+Rerunning the import keeps existing placements. Top-level horizontal rotations and three-axis translations are supported.
+Coincident placements of the same Revit type and file share the drawn geometry. Moving an instance separates its geometry.
+The linked model displays with BIMCraft's visibility rules. Per-view Revit visibility and overrides require a separate import.
+
+Model curves whose horizontal plane coincides with a single level are also editable lines in its plan. The exact XYZ curve
+and the known source plane, style and view references are independent of this projection. An annotation in a Revit legend
+keeps its curve and owner view in the source catalogue. Legacy group instances keep a verified member list there and become
+editable model groups when every member can be grouped, keeping their members in place. The Revit 2013 graphics reader uses
+the saved display geometry of family types with the instance transforms and the materials the graphics name. Import notes
+remain available in full per source element, alongside the shorter grouped import report.
+
 Moved from the root `CLAUDE.md`, word for word: the root keeps the rules and the map, and this file is read when the area is touched.
 
 - Revit files: Autodesk's files are never committed. Download sample projects into folders of their own outside the repo (the
@@ -50,8 +167,7 @@ Moved from the root `CLAUDE.md`, word for word: the root keeps the rules and the
   levels, walls, floors, pipes, ducts and cable trays as runs, and its fittings, fixtures, equipment and terminals as boxes of a family of their category, `generic.rs`). A category the name table has no name for (`inventory::category_name`) is not
   guessed at: its placed elements come in as boxes too, of a family named by the category's id (`Category -2008123`), and the note
   says its category has no name here; one whose box is the box of an element of a named category is that element's companion (every
-  pipe, fitting and duct has one in such a file), so it is left out and listed. The categories that have a name and no reader (model
-  lines, rebar, areas, assemblies, wall reveals) are listed in the notes with how many there are.
+  pipe, fitting and duct has one in such a file), so it is left out and listed. The categories that have a name and no reader (rebar, areas, assemblies, wall reveals) are listed in the notes with how many there are.
 
   The categories the name table knows that had no reader come in from the survey's own records, their category and box, with no
   new finding in an element's data (`framing.rs`, `generic.rs`'s `KINDS`). Structural framing is a beam along its box's longer side,
@@ -60,9 +176,8 @@ Moved from the root `CLAUDE.md`, word for word: the root keeps the rules and the
   line is not read and its box would make a beam of another width and direction. Structural foundations are isolated footings of their
   box (a wall foundation or a mat too). Stairs' runs, landings and supports, ramps, railings, curtain panels and mullions, wall sweeps, slab
   edges, conduits, furniture systems (of the furniture category), site pads, masses, trusses, beam systems, stiffeners and
-  connections come in as boxes of a family of their category, as fittings do, each saying so (a model group, class
-  `ElementGroup`, and terrain, class `Toposolid` or `SiteSurface`, are left out instead: a group's members come in on their
-  own, and terrain's box is a solid block over the site). Each component is of the Revit type its reference list names, as a door's
+  connections come in as boxes of a family of their category, as fittings do, each saying so. Terrain, class Toposolid or
+  SiteSurface, is left out because its box is a solid block over the site. The group reader handles ElementGroup after its members. Each component is of the Revit type its reference list names, as a door's
   is (`openings::symbol_of`; `Imported` where none is named), in a family of the Revit family's name (`openings::family_of`, the
   second list; else the family the type's other instances name; else the category's family). From 2025 a type has no record of its
   own, only a name entry, which is why both lists are read, from 2025 only (the provenance row says what was measured). Where the type's box, in the

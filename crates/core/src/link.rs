@@ -15,7 +15,7 @@ pub mod manage;
 use crate::commands::{Motion, transformed};
 use crate::geom::P2;
 use crate::ids::{Guid, Id, LINKED};
-use crate::model::{Element, Model};
+use crate::model::{Element, Link, Model};
 
 /// How close two levels' elevations must be, mm, for a link's level to stand on this project's.
 const SAME_LEVEL: f64 = 1.0;
@@ -105,22 +105,37 @@ pub fn placement(to: &Model, l: &crate::model::Link, from: &Model) -> (P2, f64, 
     }
 }
 
-/// The model the views draw: `m`, with what each of its loaded links builds. The model itself where it links nothing.
+/// Coincident imports of one Revit link type share the drawn geometry. Each remains a separate project element.
+fn drawn_links(m: &Model) -> impl Iterator<Item = (Id, &Link, &Arc<Model>)> {
+    let mut placements = BTreeSet::new();
+    // Both signs of zero describe the same placement.
+    let bits = |v: f64| if v == 0.0 { 0 } else { v.to_bits() };
+    m.elements.iter().filter_map(move |(&id, e)| {
+        let Element::Link(link) = e else { return None };
+        if link.unloaded {
+            return None;
+        }
+        let other = m.loaded.get(&link.path)?;
+        if let Some(type_id) = m.revit_source_of(id).and_then(|object| object.type_id) {
+            let (at, angle, raised) = placement(m, link, other);
+            let transform = [at.0, at.1, angle.rem_euclid(360.0), raised].map(bits);
+            if !placements.insert((type_id, link.path.as_str(), transform)) {
+                return None;
+            }
+        }
+        Some((id, link, other))
+    })
+}
+
+/// The model the views draw: `m`, with its loaded link geometry. The model itself where it links nothing.
 /// A link that can't be brought in is left out.
 pub fn seen(m: &Arc<Model>) -> Arc<Model> {
-    let links: Vec<(&crate::model::Link, &Arc<Model>)> = m
-        .elements
-        .values()
-        .filter_map(|e| match e {
-            Element::Link(l) => m.loaded.get(&l.path).map(|other| (l, other)),
-            _ => None,
-        })
-        .collect();
-    if links.is_empty() {
+    let mut links = drawn_links(m).peekable();
+    if links.peek().is_none() {
         return Arc::clone(m);
     }
     let mut out = (**m).clone();
-    for (l, other) in links {
+    for (_, l, other) in links {
         // ponytail: a link that fails (a file whose parts clash with this project's) is drawn as not there; the status of
         // `reload` says which links are loaded.
         let _ = bring(&mut out, l, other);
@@ -130,19 +145,7 @@ pub fn seen(m: &Arc<Model>) -> Arc<Model> {
 
 /// The link (this project's element) element `id` of the views' [`seen`] model comes from; none for one of the project's own.
 pub fn link_of(m: &Arc<Model>, id: Id) -> Option<Id> {
-    if !is_linked(id) {
-        return None;
-    }
-    let mut out = (**m).clone();
-    for (lid, e) in &m.elements {
-        let Element::Link(l) = e else { continue };
-        let Some(other) = m.loaded.get(&l.path) else { continue };
-        let before: BTreeSet<Id> = out.elements.keys().copied().collect();
-        if bring(&mut out, l, other).is_ok() && !before.contains(&id) && out.elements.contains_key(id) {
-            return Some(*lid);
-        }
-    }
-    None
+    origin_of(m, id).map(|(link, _)| link)
 }
 
 /// What link `l` builds, in `to`: turned and moved as the link says, on `to`'s levels where they stand at the same height.
@@ -186,19 +189,16 @@ fn bring(to: &mut Model, l: &crate::model::Link, from: &Model) -> Result<BTreeMa
 
 /// Element `id` of the views' [`seen`] model as its link holds it: the link (this project's element) and the element's GUID
 /// in the linked file, which never changes and which a dimension measuring to it keeps (`Reference::link`). None for one of
-/// the project's own. A file linked twice brings its elements in twice, the second time as copies with GUIDs of their own,
-/// so the views' GUID alone can't say which.
+/// the project's own. Distinct placements of a file get distinct element IDs, so the views' GUID alone can't say which link it is.
 pub fn origin_of(m: &Arc<Model>, id: Id) -> Option<(Id, Guid)> {
     if !is_linked(id) {
         return None;
     }
     let mut out = (**m).clone();
-    for (lid, e) in &m.elements {
-        let Element::Link(l) = e else { continue };
-        let Some(other) = m.loaded.get(&l.path) else { continue };
+    for (lid, l, other) in drawn_links(m) {
         let Ok(ids) = bring(&mut out, l, other) else { continue };
         if let Some((from, _)) = ids.iter().find(|(_, here)| **here == id) {
-            return Some((*lid, other.elements.guid(*from)?));
+            return Some((lid, other.elements.guid(*from)?));
         }
     }
     None
@@ -271,6 +271,63 @@ mod tests {
             assert_eq!(link_of(&s.model, id), Some(want));
         }
         assert_eq!(link_of(&s.model, a), None, "the link itself is the project's own");
+    }
+
+    #[test]
+    fn coincident_revit_instances_share_geometry_and_keep_their_source_ids() {
+        use crate::revit_source::{Object, RevitSource};
+
+        let path = architect("coincident-revit");
+        let mut s = Session::new();
+        let add = |s: &mut Session, name: &str, x: f64| run(s, "link", json!({"path":path,"name":name,"at":[x,0]}))["id"].as_u64().unwrap();
+        let first = add(&mut s, "First", 0.0);
+        let coincident = add(&mut s, "Coincident", -0.0);
+        let shifted = add(&mut s, "Shifted", 20_000.0);
+        let manual = add(&mut s, "Manual", 0.0);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(walls(&seen(&s.model)).len(), 16);
+        let src = |element_id| Object {
+            element_id,
+            category_id: -2_001_352,
+            type_id: Some(19),
+            category: None,
+            unique_id: None,
+            family_id: None,
+            family: None,
+            type_name: None,
+            level_id: None,
+            host_id: None,
+            group_id: None,
+            instance_parameters: Vec::new(),
+            notes: Vec::new(),
+        };
+        let mut source = RevitSource::default();
+        for (link, element_id) in [(first, 20), (coincident, 21), (shifted, 22)] {
+            source.elements.insert(s.model.guid(link), src(element_id));
+        }
+        s.model_mut().revit_source = Some(source.into());
+        let view = seen(&s.model);
+        let geometry = walls(&view);
+        assert_eq!(geometry.len(), 12);
+        assert_eq!(s.model.revit_source_of(coincident).unwrap().element_id, 21);
+        let owners: BTreeSet<_> = geometry.iter().filter_map(|(id, _)| link_of(&s.model, *id)).collect();
+        assert_eq!(owners, BTreeSet::from([first, shifted, manual]));
+        if let Some(Element::Link(l)) = s.model_mut().elements.get_mut(coincident) {
+            l.at = P2(40_000.0, 0.0);
+        }
+        assert_eq!(walls(&seen(&s.model)).len(), 16);
+    }
+
+    #[test]
+    fn another_instance_can_use_the_loaded_file_until_reload() {
+        let path = architect("reuse-loaded");
+        let mut s = Session::new();
+        run(&mut s, "link", json!({"path":path,"name":"First"}));
+        let loaded = s.model.loaded[&path].clone();
+        std::fs::remove_file(&path).unwrap();
+        run(&mut s, "link", json!({"path":path,"name":"Second","reuse_loaded":true}));
+        assert!(Arc::ptr_eq(&loaded, &s.model.loaded[&path]));
+        assert!(s.execute("link", &json!({"path":path,"name":"Third"})).is_err());
     }
 
     #[test]

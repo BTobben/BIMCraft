@@ -32,9 +32,10 @@ use crate::data::{
 };
 use crate::error::{Error, Result};
 use crate::names::{Latest, entries_32, entries_64};
+use crate::partition::Spool;
 use crate::records::{
-    CATEGORY_AT, CONTAINER_AT, HEADER_TAG_AFTER_ID, KIND_AT, KIND_PLACED, MARKER_AT, NO_CONTAINER, Record, Tags, TypeRecord, chain,
-    chain_32, declared, enclosing, f64_at, id_before, no_id, records_32, records_64, types_32, types_64, u16_at, u32_at, u64_at,
+    CATEGORY_AT, CONTAINER_AT, HEADER_TAG_AFTER_ID, KIND_AT, KIND_PLACED, MARKER_AT, NO_CONTAINER, Record, Scan, Tags, TypeRecord, chain,
+    chain_32, declared, disk_chain, f64_at, id_before, no_id, records_32, records_64, types_32, types_64, u16_at, u32_at, u64_at,
 };
 use crate::types::first_name;
 
@@ -255,16 +256,16 @@ impl Found {
 }
 
 /// Level and Grid (`DatumPlane`) records of a 2024 and later partition: found by their category, with the marker's last six bytes at `+0x50`.
-fn levels_64(buf: &[u8], tags: &Tags, release: u32, ids: &[u32], include_grids: bool, found: &mut Found) {
+fn levels_64(scan: &Scan<'_>, tags: &Tags, release: u32, ids: &[u32], include_grids: bool, found: &mut Found) {
+    let buf = scan.bytes;
     let marker = tags.marker();
-    let spans = chain(buf, &marker);
-    for hit in memchr::memmem::find_iter(buf, &OST_LEVELS.to_le_bytes()) {
+    for hit in scan.hits(&OST_LEVELS.to_le_bytes()) {
         let Some(f) = hit.checked_sub(CATEGORY_AT) else { continue };
         if f + MARKER_AT + 8 > buf.len() || u16_at(buf, f + 0x10) != Some(0) || buf[f + MARKER_AT..f + MARKER_AT + 6] != marker[2..] {
             continue;
         }
         let raw = u64_at(buf, f).unwrap_or(0);
-        let id = if no_id(raw) { enclosing(&spans, f).and_then(|s| u32::try_from(s.id).ok()) } else { Some(raw as u32) };
+        let id = if no_id(raw) { scan.owner(f).and_then(|s| u32::try_from(s.id).ok()) } else { Some(raw as u32) };
         let Some(id) = id.filter(|&id| declared(ids, id)) else { continue };
         let container = u64_at(buf, f + CONTAINER_AT).unwrap_or(0);
         let no_host = container == NO_CONTAINER || u32::try_from(container).map_or(true, |c| !declared(ids, c));
@@ -274,13 +275,13 @@ fn levels_64(buf: &[u8], tags: &Tags, release: u32, ids: &[u32], include_grids: 
     if !include_grids {
         return;
     }
-    for hit in memchr::memmem::find_iter(buf, &OST_GRIDS.to_le_bytes()) {
+    for hit in scan.hits(&OST_GRIDS.to_le_bytes()) {
         let Some(f) = hit.checked_sub(CATEGORY_AT) else { continue };
         if f + MARKER_AT + 8 > buf.len() || u16_at(buf, f + 0x10) != Some(0) || buf[f + MARKER_AT..f + MARKER_AT + 6] != marker[2..] {
             continue;
         }
         let raw = u64_at(buf, f).unwrap_or(0);
-        let id = if no_id(raw) { enclosing(&spans, f).and_then(|s| u32::try_from(s.id).ok()) } else { Some(raw as u32) };
+        let id = if no_id(raw) { scan.owner(f).and_then(|s| u32::try_from(s.id).ok()) } else { Some(raw as u32) };
         let Some(id) = id.filter(|&id| declared(ids, id)) else { continue };
         let container = u64_at(buf, f + CONTAINER_AT).unwrap_or(0);
         let no_host = container == NO_CONTAINER || u32::try_from(container).map_or(true, |c| !declared(ids, c));
@@ -292,17 +293,17 @@ fn levels_64(buf: &[u8], tags: &Tags, release: u32, ids: &[u32], include_grids: 
 
 /// Level records of a partition up to 2023: the id 14 bytes before the category (and 14 more for each item of a workshared file's
 /// list), the marker 38 after it.
-fn levels_32(buf: &[u8], tags: &Tags, release: u32, ids: &[u32], include_grids: bool, found: &mut Found) {
+fn levels_32(scan: &Scan<'_>, tags: &Tags, release: u32, ids: &[u32], include_grids: bool, found: &mut Found) {
+    let buf = scan.bytes;
     let marker = tags.marker();
-    let spans = chain_32(buf, &marker);
-    for hit in memchr::memmem::find_iter(buf, &OST_LEVELS.to_le_bytes()) {
+    for hit in scan.hits(&OST_LEVELS.to_le_bytes()) {
         if buf.get(hit + 38..hit + 44) != Some(&marker[2..]) {
             continue;
         }
         let id = if let Some((id, _)) = id_before(buf, hit, tags.header, ids) {
             id
         } else if let Some(id_at) = hit.checked_sub(14) {
-            let Some(span) = enclosing(&spans, id_at) else { continue };
+            let Some(span) = scan.owner(id_at) else { continue };
             if u16_at(buf, hit - 2) != Some(0) {
                 continue;
             }
@@ -318,13 +319,13 @@ fn levels_32(buf: &[u8], tags: &Tags, release: u32, ids: &[u32], include_grids: 
     if !include_grids {
         return;
     }
-    for hit in memchr::memmem::find_iter(buf, &OST_GRIDS.to_le_bytes()) {
+    for hit in scan.hits(&OST_GRIDS.to_le_bytes()) {
         let Some(id_at) = hit.checked_sub(14) else { continue };
         if buf.get(hit + 38..hit + 44) != Some(&marker[2..]) {
             continue;
         }
         let raw = u32_at(buf, id_at).unwrap_or(0);
-        let id = if let Some(span) = enclosing(&spans, id_at) {
+        let id = if let Some(span) = scan.owner(id_at) {
             if u16_at(buf, hit - 2) != Some(0) {
                 continue;
             }
@@ -357,7 +358,8 @@ fn is_placed_level(kind: u32, release: u32) -> bool {
 /// Name and elevation blocks: an owner id, a run of `ff`, three bytes of padding, the name's length and its UTF-16, then the
 /// elevation marker and, [`ELEVATION_AFTER_MARKER`] bytes on, the elevation in feet, which appears again with the 24 bytes
 /// before it.
-fn blocks(buf: &[u8], tags: &Tags, ids: &[u32], release: u32, found: &mut Found) {
+fn blocks(scan: &Scan<'_>, tags: &Tags, ids: &[u32], release: u32, found: &mut Found) {
+    let buf = scan.bytes;
     let wide_ids = release >= 2024;
     let (id_len, run_len) = if wide_ids { (8, RUN_64) } else { (4, RUN_32) };
     let run = vec![0xffu8; run_len];
@@ -372,7 +374,9 @@ fn blocks(buf: &[u8], tags: &Tags, ids: &[u32], release: u32, found: &mut Found)
         while index < buf.len() && buf[index] == 0xff {
             index += 1;
         }
-        if let Some(block) = block_at(buf, tags, ids, start, id_len, run_len, release) {
+        if scan.core.contains(&start)
+            && let Some(block) = block_at(buf, tags, ids, start, id_len, run_len, release)
+        {
             found.blocks.push(block);
         }
     }
@@ -453,8 +457,9 @@ fn building_story_after(buf: &[u8], name_end: usize, wide: bool) -> Option<bool>
 
 /// The levels inside other elements: objects keyed by an id (`01 00 00 00` and the `u64`) whose block has the owner's id after
 /// eight `ff` where a project level's block has its run of 56.
-fn owned_64(buf: &[u8], ids: &[u32], found: &mut Found) {
-    for at in memchr::memmem::find_iter(buf, &OBJECT_PREFIX) {
+fn owned_64(scan: &Scan<'_>, ids: &[u32], found: &mut Found) {
+    let buf = scan.bytes;
+    for at in scan.hits(&OBJECT_PREFIX) {
         let id_at = at + OBJECT_PREFIX.len();
         let Some(id) = u64_at(buf, id_at).and_then(|v| u32::try_from(v).ok()).filter(|&id| declared(ids, id)) else { continue };
         let chars = u32_at(buf, id_at + NAME_AFTER_OWNER - 4).unwrap_or(0) as usize;
@@ -487,6 +492,8 @@ const CATEGORY_MATERIAL_CATEGORIES: [i64; 4] = [-2_000_011, -2_000_032, -2_000_0
 
 /// What the second pass finds.
 pub(crate) struct Gathered {
+    pub source_classes: BTreeMap<u32, String>,
+    pub source_parameters: BTreeMap<u32, Vec<bimcraft_core::revit_source::Parameter>>,
     pub data: Data,
     /// The name of each material whose name was read once and is its alone.
     pub materials: BTreeMap<u32, String>,
@@ -514,6 +521,8 @@ pub(crate) struct Gathered {
 pub(crate) struct Wants {
     /// The elements whose data is kept.
     pub data: BTreeSet<u32>,
+    pub source_data: BTreeSet<u32>,
+    pub parameter_classes: BTreeMap<u32, u16>,
     /// The ids of the materials.
     pub materials: BTreeSet<u32>,
     /// The columns, with their record boxes.
@@ -538,6 +547,7 @@ impl crate::Revit {
     /// Reads the inventory and keeps deduplicated per-element records (with `bbox_mm`, `location_mm`, `class_name`, and `level_id`)
     /// from the single `Partitions/*` stream pass.
     pub fn detailed_inventory(&mut self) -> Result<DetailedInventory> {
+        self.check_geometry_partitions()?;
         let survey = self.survey(&|_| true)?;
         let schema = self.schema()?;
         let level_ids: BTreeSet<u32> = survey.inventory.levels.iter().map(|l| l.id).collect();
@@ -612,6 +622,7 @@ impl crate::Revit {
         if !wide {
             wanted.extend(material_ids);
         }
+        let bounded = wants.source_data.difference(&wanted).copied().collect();
         let wanted = &wanted;
         let mut data = Data::new();
         let mut materials: BTreeMap<u32, Option<String>> = BTreeMap::new();
@@ -621,10 +632,23 @@ impl crate::Revit {
         let mut room_names = Latest::default();
         let mut placements = Latest::default();
         let mut drawn = Latest::default();
+        let mut source_classes = BTreeMap::new();
+        let mut source_parameters = Latest::default();
         // The graphics are read by the classes the file's own schema gives, and found by the ids of the file's elements; where
         // each one's start is kept (its newest partition's), for the symbols drawn, which are read after this pass.
-        let schema = if wants.drawings.is_empty() && wants.materials.is_empty() { None } else { self.schema().ok() };
-        let layouts = schema.as_ref().and_then(crate::graphics::Layouts::of);
+        let schema = if wants.drawings.is_empty()
+            && wants.materials.is_empty()
+            && wants.source_data.is_empty()
+            && wants.parameter_classes.is_empty()
+        {
+            None
+        } else {
+            self.schema().ok()
+        };
+        let layouts = schema.as_ref().and_then(crate::graphics::Layouts::of).map(|mut layouts| {
+            layouts.legacy_graphics = release == 2013;
+            layouts
+        });
         let every: BTreeSet<u32> =
             if layouts.is_some() && !wants.drawings.is_empty() { ids.iter().copied().collect() } else { BTreeSet::new() };
         let mut looks: BTreeMap<u32, Option<crate::data::Look>> = BTreeMap::new();
@@ -632,14 +656,26 @@ impl crate::Revit {
         for (k, name) in names.iter().enumerate() {
             let number = name.rsplit('/').next().and_then(|n| n.parse::<u32>().ok()).unwrap_or(0);
             let buf = self.inflate_all(name)?.bytes;
+            if release == 2013
+                && let Some(schema) = &schema
+            {
+                crate::source::legacy_classes(&buf, schema, ids, &mut source_classes);
+                crate::source::legacy_parameters(&buf, schema, tags, &wants.parameter_classes, ids, number, &mut source_parameters);
+            }
             element_data(&buf, tags, wide, wanted, number, &mut data);
+            crate::data::source_data(&buf, tags, wide, &bounded, number, &mut data);
             element_placements(&buf, tags, wide, &wants.placements, number, &mut placements);
             material_names(&buf, tags, wide, ids, layouts.as_ref(), &mut materials, &mut looks);
             category_materials(&buf, tags, release, &CATEGORY_MATERIAL_CATEGORIES, &mut styled);
             column_nodes(&buf, columns, &mut nodes);
             room_entries(&buf, wide, &wants.rooms, number, &mut room_names);
             if let Some(layouts) = &layouts {
-                for (id, at) in crate::graphics::roots(&buf, layouts, &every) {
+                let roots = if release == 2013 {
+                    crate::graphics::roots_2013(&buf, layouts, &every)
+                } else {
+                    crate::graphics::roots(&buf, layouts, &every)
+                };
+                for (id, at) in roots {
                     if trees.get(&id).is_none_or(|(held, ..)| *held <= number) {
                         trees.insert(id, (number, k, at));
                     }
@@ -722,6 +758,8 @@ impl crate::Revit {
             .collect();
         let looks = looks.into_iter().filter(|(id, _)| materials.contains_key(id)).filter_map(|(id, l)| Some((id, l?))).collect();
         Ok(Gathered {
+            source_classes,
+            source_parameters: source_parameters.into_values(),
             data,
             looks,
             materials,
@@ -760,28 +798,39 @@ impl crate::Revit {
         let mut records = 0;
         let (mut kept, mut types) = (Vec::new(), Vec::new());
         for name in names {
-            // One partition at a time: it is inflated, read and dropped.
             let number = name.rsplit('/').next().and_then(|n| n.parse::<u32>().ok()).unwrap_or(0);
-            let buf = self.inflate_all(&name)?.bytes;
             let mut found = Found::default();
-            let mut seen = |r: Record| {
-                found.element(r.category, r.id, r.class_tag, r.placed);
-                if keep(r.category) {
-                    kept.push(r);
+            let mut scan = |window: Scan<'_>| {
+                let mut seen = |r: Record| {
+                    found.element(r.category, r.id, r.class_tag, r.placed);
+                    if keep(r.category) {
+                        kept.push(r);
+                    }
+                };
+                if wide {
+                    records_64(&window, &tags, &ids, number, &mut seen);
+                    types_64(&window, &tags, &ids, number, &mut |t| types.push(t));
+                    levels_64(&window, &tags, release, &ids, keep(OST_GRIDS), &mut found);
+                    owned_64(&window, &ids, &mut found);
+                } else {
+                    records_32(&window, &tags, &ids, number, &mut seen);
+                    types_32(&window, &tags, &ids, number, &mut |t| types.push(t));
+                    levels_32(&window, &tags, release, &ids, keep(OST_GRIDS), &mut found);
                 }
+                blocks(&window, &tags, &ids, release, &mut found);
             };
-            if wide {
-                records_64(&buf, &tags, &ids, number, &mut seen);
-                types_64(&buf, &tags, &ids, number, &mut |t| types.push(t));
-                levels_64(&buf, &tags, release, &ids, keep(OST_GRIDS), &mut found);
-                owned_64(&buf, &ids, &mut found);
+            let marker = tags.marker();
+            if self.beyond_whole_stream_limit(&name) {
+                let context = |error| Error::Io(format!("temporary partition {name}: {error}"));
+                let mut spool = Spool::new(self, &name)?;
+                let spans = disk_chain(&mut spool.file, spool.len, &marker, wide).map_err(context)?;
+                // Two 1024-entry reference lists or the largest legacy worksharing prologue fit in 32 KiB.
+                spool.windows(32 << 10, |origin, core, bytes| scan(Scan { origin, core, bytes, spans: &spans })).map_err(context)?;
             } else {
-                records_32(&buf, &tags, &ids, number, &mut seen);
-                types_32(&buf, &tags, &ids, number, &mut |t| types.push(t));
-                levels_32(&buf, &tags, release, &ids, keep(OST_GRIDS), &mut found);
+                let bytes = self.inflate_all(&name)?.bytes;
+                let spans = if wide { chain(&bytes, &marker) } else { chain_32(&bytes, &marker) };
+                scan(Scan { bytes: &bytes, origin: 0, core: 0..bytes.len(), spans: &spans });
             }
-            blocks(&buf, &tags, &ids, release, &mut found);
-            drop(buf);
             records += found.records;
             owned.extend(found.owned);
             for ((category, id), (class_tag, placed)) in found.elements {

@@ -385,6 +385,28 @@ pub struct FilledRegion {
     pub pattern_angle: f64,
 }
 
+/// Solve an annotation region. Small paper symbols need submillimetre edges, while larger regions keep the regular
+/// building sketch tolerance and its snapping behaviour.
+pub fn region_profile(lines: &[SketchLine]) -> Result<crate::sketch::Profile, Vec<crate::sketch::Problem>> {
+    let result = crate::sketch::solve(lines);
+    if result.is_ok() {
+        return result;
+    }
+    let Some(origin) = lines.first().map(SketchLine::start) else { return result };
+    if lines.len() > 200 || lines.iter().flat_map(SketchLine::points).any(|p| p.dist(origin) > 50.0) {
+        return result;
+    }
+    const ZOOM: f64 = 20.0;
+    let closer: Vec<_> = lines.iter().map(|line| line.map(|p| (p - origin) * ZOOM)).collect();
+    let Ok(mut profile) = crate::sketch::solve(&closer) else { return result };
+    for region in &mut profile.regions {
+        for point in region.outer.iter_mut().chain(region.holes.iter_mut().flatten()) {
+            *point = *point * (1.0 / ZOOM) + origin;
+        }
+    }
+    Ok(profile)
+}
+
 pub fn at_origin(p: &P2) -> bool {
     *p == P2(0.0, 0.0)
 }

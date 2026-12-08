@@ -75,7 +75,7 @@ pub(crate) fn import(cx: &mut Import, f: &Facts, g: &Gathered) {
         match made {
             Ok(room) => {
                 let id = cx.model.insert(Element::Room(room));
-                cx.from.insert(id, format!("Room {}", r.id));
+                cx.made(id, r.id, format!("Room {}", r.id));
             }
             Err(why) => cx.left_out("room", r.id, &why),
         }

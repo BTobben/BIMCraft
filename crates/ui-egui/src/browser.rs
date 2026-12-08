@@ -29,7 +29,6 @@ pub enum Tab {
     Schedules,
     Sheets,
     Families,
-    /// Not yet: drafting legends are still to come.
     Legends,
 }
 
@@ -59,7 +58,7 @@ impl Tab {
     }
 
     fn ready(self) -> bool {
-        self != Tab::Legends
+        true
     }
 }
 
@@ -96,6 +95,7 @@ enum Act {
     Open3D(Option<Id>),
     /// A family's type: the Component tool places it.
     Place(String, String),
+    PlaceDetail(String),
     /// A plan's right-click menu: a duplicate of it, in a mode of the command's.
     Duplicate(Id, &'static str),
     /// A right-click menu's Delete: the elements it names go, as Delete takes them.
@@ -410,6 +410,10 @@ impl BimApp {
                 self.component = Some((family, ty));
                 self.set_tool(Tool::Component);
             }
+            Some(Act::PlaceDetail(ty)) => {
+                self.group_type = ty;
+                self.set_tool(Tool::DetailGroup);
+            }
             Some(Act::Duplicate(view, mode)) => self.duplicate_view_of(view, mode),
             Some(Act::Underlay(source)) => self.show_as_underlay(source),
             Some(Act::Delete(ids)) => {
@@ -524,8 +528,14 @@ impl BimApp {
             out.push(self.schedules_node());
         }
         if wants(Tab::Sheets) && (tab == Tab::Sheets || !self.sheets().is_empty()) {
-            let sheets = self.sheets().into_iter().map(|(id, name)| self.view_leaf(&name, Sheet::Paper(id))).collect();
+            let sheets = self.sheets().into_iter().map(|(id, name)| self.sheet_node(id, &name)).collect();
             out.push(Node::group(t("Sheets (all)"), true, sheets));
+        }
+        if wants(Tab::Legends) {
+            let legends = self.legend_nodes();
+            if tab == Tab::Legends || !legends.is_empty() {
+                out.push(Node::group(t("Legends"), true, legends));
+            }
         }
         if wants(Tab::Families) {
             out.push(self.families_node(tab == Tab::Families));
@@ -556,7 +566,7 @@ impl BimApp {
             }
         }
         let sheets = self.sheets().into_iter().map(|(id, name)| self.view_leaf(&name, Sheet::Paper(id)));
-        let nodes: Vec<Node> = [self.views_node(), self.schedules_node()].into_iter().chain(sheets).collect();
+        let nodes: Vec<Node> = [self.views_node(), self.schedules_node()].into_iter().chain(sheets).chain(self.legend_nodes()).collect();
         let mut out = Vec::new();
         walk(self, &nodes, &mut out);
         out
@@ -564,6 +574,40 @@ impl BimApp {
 
     fn view_leaf(&self, name: &str, sheet: Sheet) -> Node {
         Node::leaf(name, Act::Open(sheet), self.sheet == sheet)
+    }
+
+    fn legend_nodes(&self) -> Vec<Node> {
+        let m = &self.session.model;
+        let mut legends: Vec<_> = m
+            .sheets()
+            .into_iter()
+            .filter(|&id| m.is_revit_legend(id))
+            .filter_map(|id| Some(self.view_leaf(m.view_name(id)?, Sheet::Paper(id))))
+            .collect();
+        legends.sort_by(|a, b| a.label.cmp(&b.label));
+        legends
+    }
+
+    fn sheet_node(&self, id: Id, name: &str) -> Node {
+        let m = &self.session.model;
+        let mut views = Vec::new();
+        for placed in m.on_sheet(id) {
+            let Some(Element::Viewport(vp)) = m.elements.get(placed) else { continue };
+            let (Some(view), Some(label)) = (m.elements.id(vp.view), m.view_name(vp.view)) else { continue };
+            let sheet = match m.elements.get(view) {
+                Some(Element::Sheet(_)) if m.is_revit_legend(view) => Sheet::Paper(view),
+                Some(Element::Level(_) | Element::PlanView(_)) => Sheet::Plan(view),
+                Some(Element::Section(_) | Element::Elevation(_)) => Sheet::Section(view),
+                Some(Element::Schedule(_) | Element::PanelSchedule(_) | Element::RebarDetail(_)) => Sheet::Table(view),
+                _ => continue,
+            };
+            views.push(self.view_leaf(label, sheet));
+        }
+        if views.is_empty() {
+            return self.view_leaf(name, Sheet::Paper(id));
+        }
+        views.insert(0, self.view_leaf(name, Sheet::Paper(id)));
+        Node::group(name, self.sheet == Sheet::Paper(id), views)
     }
 
     /// Views (all): plans, ceiling plans, the 3D view, elevations and sections.
@@ -730,8 +774,12 @@ impl BimApp {
     /// The sheets, by number, as "A101 - Name".
     fn sheets(&self) -> Vec<(Id, String)> {
         let m = &self.session.model;
-        let mut sheets: Vec<(Id, String)> =
-            m.rare("sheet").into_iter().filter_map(|id| m.sheet(id).map(|s| (id, format!("{} - {}", s.number, s.name)))).collect();
+        let mut sheets: Vec<(Id, String)> = m
+            .sheets()
+            .into_iter()
+            .filter(|&id| !m.is_revit_legend(id))
+            .filter_map(|id| m.sheet(id).map(|s| (id, format!("{} - {}", s.number, s.name))))
+            .collect();
         sheets.sort_by(|a, b| a.1.cmp(&b.1));
         sheets
     }
@@ -793,6 +841,14 @@ impl BimApp {
         categories.sort_by_key(|n| n.label.to_lowercase());
         let mut components: Vec<Node> = components.collect();
         components.sort_by_key(|n| n.label.to_lowercase());
+        let detail = m
+            .detail_groups
+            .keys()
+            .map(|name| Node::leaf(name, Act::PlaceDetail(name.clone()), self.tool == Tool::DetailGroup && self.group_type == *name))
+            .collect::<Vec<_>>();
+        if !detail.is_empty() {
+            categories.push(Node::group(t("Detail Groups"), false, detail));
+        }
         Node::group(t("Families"), open, categories.into_iter().chain(components).collect())
     }
 }
@@ -839,6 +895,38 @@ fn marked(ui: &Ui, label: &str, words: &[String]) -> egui::WidgetText {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_revit_legend_opens_from_legends_and_from_its_sheet() {
+        use bimcraft_core::geom::P2;
+        use bimcraft_core::model::{Sheet as Paper, Viewport};
+        use bimcraft_core::revit_source::{LegendSheet, RevitSource};
+        use serde_json::json;
+
+        let mut session = bimcraft_core::engine::Session::new();
+        let model = session.model_mut();
+        let paper = model.insert(Element::Sheet(Paper { number: "A1".into(), name: "Paper".into(), ..Paper::default() }));
+        let legend = model.insert(Element::Sheet(Paper { number: "RVT-DETAIL-5".into(), name: "Devices".into(), ..Paper::default() }));
+        let (paper_guid, legend_guid) = (model.guid(paper), model.guid(legend));
+        let mut source = RevitSource::default();
+        source.legend_sheets.insert(
+            5,
+            LegendSheet { sheet: legend_guid, origin_mm: [0.0, 0.0], layout: Some(json!({"reference":{"scale":1,"notes":[]}})) },
+        );
+        model.revit_source = Some(source.into());
+        model.insert(Element::Viewport(Viewport {
+            sheet: paper_guid,
+            view: legend_guid,
+            at: P2(100.0, 100.0),
+            scale: 1.0,
+            follow_scale: false,
+        }));
+        let app = BimApp::new(session);
+        assert_eq!(app.sheets().iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![paper]);
+        let open = Act::Open(Sheet::Paper(legend));
+        assert_eq!(app.legend_nodes()[0].act, open);
+        assert!(app.sheet_node(paper, "A1 - Paper").kids.iter().any(|entry| entry.act == open));
+    }
 
     #[test]
     fn a_word_matches_anywhere_case_aside_and_marks_each_place() {

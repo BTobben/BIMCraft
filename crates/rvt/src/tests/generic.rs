@@ -104,8 +104,9 @@ fn a_placed_element_of_a_category_with_no_name_comes_in_as_a_box_of_a_family_nam
         assert!(says("its category has no name here"), "{:?}", i.skipped);
         assert!(says("1 category -2002000 element left out, it has no volume") && says("ids 303"), "{:?}", i.skipped);
         let unread: Vec<&str> = i.skipped.iter().map(String::as_str).filter(|s| s.contains("no reader")).collect();
-        assert_eq!(unread.len(), 2, "{unread:?}");
-        assert!(unread.iter().any(|s| s.contains("Structural Rebar")) && unread.iter().any(|s| s.contains("Lines")), "{unread:?}");
+        assert_eq!(unread.len(), 1, "{unread:?}");
+        assert!(unread.iter().any(|s| s.contains("Structural Rebar")), "{unread:?}");
+        assert!(says("1 line left out, no line or arc matches its source record"), "{:?}", i.skipped);
     }
 }
 

@@ -93,8 +93,11 @@ pub(crate) fn symbol_of(r: &Record, symbols: &BTreeSet<u32>, g: &Gathered, categ
 const NAMED_TYPES: u32 = 2025;
 
 /// The family of a family instance as Revit 2025 writes it: the one id of the second reference list with a name entry of the
-/// instance's own category, and the name. None before 2025, where nothing says what the second list names.
+/// instance's own category, and the name. In 2013 the referenced object's class corroborates the family.
 pub(crate) fn family_of(r: &Record, g: &Gathered, category: i64, release: u32) -> Option<(u32, String)> {
+    if release == 2013 {
+        return one_named(r, &r.refs2, g, |id, _| g.source_classes.get(&id).is_some_and(|class| class == "Family"));
+    }
     if release < NAMED_TYPES {
         return None;
     }
@@ -429,6 +432,6 @@ pub(crate) fn import(cx: &mut Import, f: &Facts, g: &Gathered) {
         }
         let (element, label) = if p.door { (Element::Door(opening), "Door") } else { (Element::Window(opening), "Window") };
         let id = cx.model.insert(element);
-        cx.from.insert(id, format!("{label} {}", p.id));
+        cx.made(id, p.id, format!("{label} {}", p.id));
     }
 }

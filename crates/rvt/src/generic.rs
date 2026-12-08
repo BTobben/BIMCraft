@@ -697,6 +697,10 @@ fn boxes(
     let mut plans: Vec<Plan> = Vec::new();
     for r in records() {
         // A model group is no body, and terrain's box is a solid block over the site: neither is a box of anything.
+        if r.category == crate::source::OST_GROUPS && f.tags.group == Some(r.class_tag) {
+            // The source group reader handles these records after the members are made.
+            continue;
+        }
         if f.tags.group == Some(r.class_tag) {
             cx.left_out(label, r.id, "it is a model group (class ElementGroup): its members come in on their own, and its box is no body");
             continue;
@@ -841,7 +845,7 @@ fn boxes(
         match built {
             Ok(component) => {
                 let id = cx.model.insert(Element::Component(component));
-                cx.from.insert(id, format!("{label} {}", r.id));
+                cx.made(id, r.id, format!("{label} {}", r.id));
                 match (drawn, p.why, &p.draws) {
                     (Some(d), ..) => cx.note(label, r.id, if d.own { DRAWN } else { SHAPED }),
                     (None, None, Err(not)) => cx.note(label, r.id, &format!("{turned_so}; {not}")),

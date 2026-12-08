@@ -113,7 +113,7 @@ pub(crate) fn import(cx: &mut Import, f: &Facts, g: &Gathered) {
                         (Element::Column(column), "Column")
                     };
                     let id = cx.model.insert(element);
-                    cx.from.insert(id, format!("{label} {}", r.id));
+                    cx.made(id, r.id, format!("{label} {}", r.id));
                     cx.note("column", r.id, "comes in as the rectangle of its box: the shape of its section is not read");
                     if fell_back {
                         cx.note("column", r.id, "it is turned, and its family symbol's size is not known: it comes in as its box, turned");

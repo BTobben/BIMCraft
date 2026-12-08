@@ -4,6 +4,17 @@
 mod mcp;
 mod pyaddins;
 mod revit;
+mod revit_details;
+mod revit_drawings;
+mod revit_formulas;
+mod revit_import;
+mod revit_layout;
+mod revit_links;
+mod revit_model_views;
+mod revit_paper;
+mod revit_reference;
+mod revit_semantics;
+mod revit_sheets;
 mod window;
 
 use std::io::Write;
@@ -23,8 +34,22 @@ const USAGE: &str = "USAGE:
       .bimc (the project; .bimt a template, which open starts a new project from), .ifc (IFC4), .glb (the 3D view's scene as glTF), .svg or .png (the lowest level's plan).
       Scripts may name a line `@name = ID {json}`; later values use `@name`, `$last`, `$-2` or a field such as `@walls.ids.0`.
       --highrise builds an original 20-storey performance sample (about 10,000 elements).
+      --revit-reference FILE attaches a Revit API export for the open project's exact source revision.
+      --revit-drawings makes verified Revit legend vectors editable on sheets and applies verified plan line styles.
+      --revit-detail-reference FILE recovers editable curves from a Revit API export for missing detail lines.
+      --revit-sheet-reference FILE imports Revit sheets and legend annotations from a sheet reference export.
+      --revit-project-semantics FILE imports live sheet lists and named 3D views, and retains source family formulas.
+      --revit-link-reference FILE places explicitly bound BIMCraft companion models at their Revit link transforms.
+      --revit-legend-layout FILE places raster images from a Revit legend export on its BIMCraft sheet.
+  bimcraft-cli import-revit IN.rvt REFERENCES.json OUT.bimc
+                                 import one RVT revision together with the exports listed in REFERENCES.json
   bimcraft-cli info FILE         levels, element counts, types and warnings of a project or an IFC file; of a Revit .rvt or
                                  .rfa file, its release, last save, levels and element counts by category
+  bimcraft-cli source FILE       captured Revit source identities, relationships and geometry
+  bimcraft-cli source PROJECT --formulas TYPE_ID [INPUTS_JSON]
+                                 evaluate retained family formulas with explicit inputs in BIMCraft units
+  bimcraft-cli info FILE --partition STREAM
+                                 inspect a Revit partition's gzip members with bounded memory
   bimcraft-cli convert IN OUT    a project, an IFC file or a Revit .rvt file to .ifc, .glb, .svg, .png or .bimc
   bimcraft-cli commands          every command and its parameters
   bimcraft-cli mcp [--read-only] [FILE | --connect [PORT]]
@@ -94,6 +119,13 @@ fn cli(args: &[String], out: &mut impl Write) -> Result<(), String> {
                         let path = value()?;
                         s.script(&std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?)?
                     }
+                    "--revit-reference" => vec![revit_reference::attach(&mut s, value()?)?],
+                    "--revit-drawings" => vec![revit_drawings::present(&mut s)?],
+                    "--revit-detail-reference" => vec![revit_details::attach(&mut s, value()?)?],
+                    "--revit-sheet-reference" => vec![revit_sheets::attach(&mut s, value()?)?],
+                    "--revit-project-semantics" => vec![revit_semantics::attach(&mut s, value()?)?],
+                    "--revit-link-reference" => vec![revit_links::attach(&mut s, value()?)?],
+                    "--revit-legend-layout" => vec![revit_layout::attach(&mut s, value()?)?],
                     "--save" => vec![s.execute("save", &json!({ "path": value()? }))?],
                     flag if flag.starts_with("--") => return Err(format!("unknown option `{flag}`\n\n{USAGE}")),
                     file if revit::is_revit(file) => vec![revit::open(&mut s, file)?],
@@ -106,13 +138,37 @@ fn cli(args: &[String], out: &mut impl Write) -> Result<(), String> {
             }
             Ok(())
         }
+        [cmd, input, manifest, output] if cmd == "import-revit" => print_pretty(out, &revit_import::run(&mut s, input, manifest, output)?),
         [cmd, file] if cmd == "info" && revit::is_revit(file) => print_pretty(out, &revit::info(file)?),
+        [cmd, file, flag, stream] if cmd == "info" && flag == "--partition" && revit::is_revit(file) => {
+            print_pretty(out, &revit::partition_info(file, stream)?)
+        }
         [cmd, file, flag] if cmd == "info" && revit::is_revit(file) && (flag == "--elements-detail" || flag == "--json") => {
             print_pretty(out, &revit::info_with_options(file, true)?)
         }
         [cmd, file] if cmd == "info" => {
             s.execute("open", &json!({ "path": file }))?;
             print_pretty(out, &s.execute("inspect", &json!({}))?)
+        }
+        [cmd, file, flag, type_id, input @ ..] if cmd == "source" && flag == "--formulas" && input.len() <= 1 => {
+            let type_id = type_id.parse::<u32>().map_err(|why| format!("invalid Revit type ID: {why}"))?;
+            let values = input
+                .first()
+                .map(|values| serde_json::from_str(values).map_err(|why| format!("formula inputs must be named numbers: {why}")))
+                .transpose()?
+                .unwrap_or_default();
+            s.execute("open", &json!({"path": file}))?;
+            print_pretty(out, &revit_formulas::evaluate(&s.model, type_id, &values)?)
+        }
+        [cmd, file] if cmd == "source" => {
+            if revit::is_revit(file) {
+                revit::open(&mut s, file)?;
+            } else {
+                s.execute("open", &json!({ "path": file }))?;
+            }
+            let source = s.model.revit_source.as_deref().ok_or("this project has no Revit source data")?;
+            serde_json::to_writer_pretty(&mut *out, source).map_err(|e| format!("stdout: {e}"))?;
+            writeln!(out).map_err(|e| format!("stdout: {e}"))
         }
         [cmd, from, to] if cmd == "convert" => {
             if revit::is_revit(from) {
@@ -495,6 +551,105 @@ modify {"id":"$last","mark":"Entry"}"#,
         for f in [project, ifc, converted] {
             let _ = std::fs::remove_file(f);
         }
+    }
+
+    #[cfg(feature = "rvt")]
+    #[test]
+    fn revit_import_package_uses_one_revision_and_resolves_links_from_the_output() {
+        use bimcraft_core::revit_source::RevitSource;
+
+        let host = revit::tests::house("package-host.rvt");
+        let source = cli_out(&["source", &host]).unwrap();
+        let source: Value = serde_json::from_str(&source).unwrap();
+        let sha = source["document"]["sha256"].as_str().unwrap();
+        let root = std::path::Path::new(&host).with_extension("package");
+        let references = root.join("references");
+        let projects = root.join("projects");
+        std::fs::create_dir_all(&references).unwrap();
+        std::fs::create_dir_all(&projects).unwrap();
+        let target = projects.join("companion.bimc");
+        let output = projects.join("assembled.bimc");
+        let manifest = references.join("import.json");
+        let link_file = references.join("links.json");
+        let target_hash = "ab".repeat(32);
+        let mut companion = Session::new();
+        let mut target_source = RevitSource::default();
+        target_source.document.sha256 = Some(target_hash.clone());
+        companion.model_mut().revit_source = Some(target_source.into());
+        companion.execute("save", &json!({"path":target})).unwrap();
+        std::fs::write(&manifest, json!({"links":"links.json","details":"details.json"}).to_string()).unwrap();
+        std::fs::write(references.join("details.json"), json!({"sourceSha256":sha,"lines":{},"views":{}}).to_string()).unwrap();
+        let mut links = json!({
+            "sourceSha256":sha,
+            "types":[{"id":11,"name":"Companion.rvt","nested":false}],
+            "instances":[{"id":12,"type":11,"uid":"ec3d1dae-0e41-44fa-b9df-32fd7e8a6c73-0000000c",
+                "transform":{"origin":[111,222,333],"x":[1,0,0],"y":[0,1,0],"z":[0,0,1]}}],
+            "targetModels":{"11":{"path":"companion.bimc","sourceSha256":target_hash}}
+        });
+        std::fs::write(&link_file, links.to_string()).unwrap();
+        let (manifest, output_arg) = (manifest.to_string_lossy(), output.to_string_lossy());
+        let args = ["import-revit", &host, &manifest, &output_arg];
+        let result: Value = serde_json::from_str(&cli_out(&args).unwrap()).unwrap();
+        assert_eq!(result["references"]["details"]["detail_lines_added"], 0);
+        assert_eq!(result["references"]["links"]["revit_links"][0]["source_id"], 12);
+        assert_eq!(result["references"]["links"]["revit_links"][0]["raised"], 333.0);
+        let reopened = cli_out(&["run", &output_arg, "--cmd", r#"links {"kind":"projects"}"#]).unwrap();
+        let reported: Value = serde_json::from_str(reopened.lines().last().unwrap()).unwrap();
+        assert_eq!(reported["projects"][0]["status"], "loaded");
+        assert_eq!(reported["projects"][0]["path_type"], "relative");
+        let companion_before = std::fs::read(&target).unwrap();
+        let error = cli_out(&["import-revit", &host, &manifest, &target.to_string_lossy()]).unwrap_err();
+        assert!(error.contains("output is also a linked project"), "{error}");
+        assert_eq!(std::fs::read(&target).unwrap(), companion_before);
+        let saved = std::fs::read(&output).unwrap();
+        links["sourceSha256"] = json!("0".repeat(64));
+        std::fs::write(&link_file, links.to_string()).unwrap();
+        let error = cli_out(&args).unwrap_err();
+        assert!(error.contains("links.json") && error.contains("different host revision"), "{error}");
+        assert_eq!(std::fs::read(&output).unwrap(), saved);
+        links["sourceSha256"] = json!(sha);
+        links["targetModels"]["11"]["sourceSha256"] = json!("0".repeat(64));
+        std::fs::write(&link_file, links.to_string()).unwrap();
+        let error = cli_out(&args).unwrap_err();
+        assert!(error.contains("does not match the bound Revit revision"), "{error}");
+        assert_eq!(std::fs::read(&output).unwrap(), saved);
+        std::fs::remove_dir_all(&root).unwrap();
+        let _ = std::fs::remove_file(host);
+    }
+
+    #[test]
+    fn revit_source_family_formulas_evaluate_without_changing_the_project() {
+        use bimcraft_core::revit_source::RevitSource;
+
+        let length = "autodesk.spec.aec:length-2.0.0";
+        let mut session = Session::new();
+        let source = RevitSource {
+            project_semantics: Some(json!({"families":[{"name":"Symbol","types":[{"id":18,"name":"Standard"}],"formulas":[
+                {"name":"Offset","formula":"if(Input < -100 mm, 0 mm, if(Input > 100 mm, 200 mm, Input + 100 mm))","spec":length,"instance":true},
+                {"name":"Twice","formula":"Offset * 2","spec":length,"instance":true},
+                {"name":"Missing","formula":"Unprovided + 2 mm","spec":length,"instance":true},
+                {"name":"Loop","formula":"Loop + 1 mm","spec":length,"instance":true}
+            ]}]})),
+            ..RevitSource::default()
+        };
+        session.model_mut().revit_source = Some(source.into());
+        let file = std::env::temp_dir().join(format!("bimcraft-cli-revit-formulas-{}.bimc", std::process::id()));
+        session.execute("save", &json!({"path":file})).unwrap();
+        let before = std::fs::read(&file).unwrap();
+        let run = |values| {
+            let result = cli_out(&["source", &file.to_string_lossy(), "--formulas", "18", values]).unwrap();
+            serde_json::from_str::<Value>(&result).unwrap()
+        };
+        let data = run(r#"{"Input":10}"#);
+        assert_eq!(data["formulas"]["Offset"]["value"], 110.0);
+        assert_eq!(data["formulas"]["Offset"]["unit"], "mm");
+        assert_eq!(data["formulas"]["Twice"]["value"], 220.0);
+        assert!(data["formulas"]["Missing"]["error"].as_str().unwrap().contains("Unprovided"));
+        assert!(data["formulas"]["Loop"]["error"].as_str().unwrap().contains("cycle"));
+        assert_eq!(run(r#"{"Input":-150}"#)["formulas"]["Offset"]["value"], 0.0);
+        assert_eq!(run(r#"{"Input":150}"#)["formulas"]["Offset"]["value"], 200.0);
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        let _ = std::fs::remove_file(file);
     }
 
     #[cfg(feature = "rvt")]

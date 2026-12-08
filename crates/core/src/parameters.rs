@@ -97,7 +97,7 @@ pub struct DictionaryRef {
 }
 
 /// The categories whose elements have no type: a type parameter can't be for them.
-pub const TYPELESS: [&str; 6] = ["room", "stair", "ramp", "mass", "project", "material"];
+pub const TYPELESS: [&str; 7] = ["room", "stair", "ramp", "mass", "project", "material", "sheet"];
 
 /// The category of project parameters a family's elements are.
 pub fn family_category(c: Category) -> &'static str {

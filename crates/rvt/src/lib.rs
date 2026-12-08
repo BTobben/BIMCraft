@@ -25,6 +25,7 @@ pub mod info;
 pub mod inventory;
 mod names;
 mod openings;
+mod partition;
 mod pipes;
 mod placement;
 pub mod preview;
@@ -36,12 +37,14 @@ mod rooms;
 pub mod schema;
 mod shapes;
 mod sketch;
+mod source;
 pub mod types;
 mod walls;
 
 pub use container::{BASIC_FILE_INFO, Limits, Revit};
 pub use error::{Error, Result};
 pub use import::{import, import_path, import_path_with_origins};
+pub use partition::{MAX_PARTITION_OUTPUT, PartitionStats};
 
 #[cfg(test)]
 mod tests;

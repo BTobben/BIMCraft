@@ -72,6 +72,7 @@ fn framing_in(m: &Model, work: &Work, view: impl Key, scale: f64) -> Option<View
             let (width, height) = panel::size(m, ps)?;
             return Some(View { angle: 0.0, scale: 1.0, cx: 0.0, cy: 0.0, width, height });
         }
+        Element::Sheet(legend) if m.is_revit_legend(view) && scale == 1.0 => return Some(page(paper(&legend.size)?)),
         // A rebar detail draws its own picture, at the scale it is placed at.
         Element::RebarDetail(rd) => {
             let (width, height) = detail::size(m, rd, k)?;
@@ -133,6 +134,10 @@ pub fn follow_scale(m: &mut Model, view: impl Key, scale: f64) {
 /// sheet's room, clear of the views there and the title block (or in the title block's drawing
 /// area). If none fits, use the coarsest offered scale. Assigned view and template scales are kept.
 pub fn default_scale(m: &Model, sheet: impl Key, view: impl Key) -> f64 {
+    let view = m.guid(view);
+    if m.is_revit_legend(view) {
+        return 1.0;
+    }
     let own = graphics::scale_of(m, view);
     let assigned = graphics::graphics_of(m, view).is_some_and(|g| g.resolved(m).scale.is_some());
     if assigned || !matches!(m.elements.get(view), Some(Element::View3D(_))) {
@@ -155,7 +160,12 @@ fn frame_in(m: &Model, work: &Work, id: impl Key) -> Option<(View, (f32, f32))> 
     let Some(Element::Viewport(vp)) = m.elements.get(id) else { return None };
     let view = framing_in(m, work, vp.view, vp.scale)?;
     let (x, y) = page(paper(&m.sheet(vp.sheet)?.size)?).px(vp.at);
-    Some((view, (x - view.width as f32 / 2.0, y - view.height as f32 / 2.0)))
+    let height = match m.elements.get(vp.view) {
+        Some(Element::Schedule(sc)) => sc.paper.as_ref().map(|p| (p.anchor_height * DENSITY) as f32),
+        _ => None,
+    }
+    .unwrap_or(view.height as f32);
+    Some((view, (x - view.width as f32 / 2.0, y - height / 2.0)))
 }
 
 /// Clearance between automatically placed views and the title block, mm.
@@ -165,8 +175,9 @@ const UNDER: f64 = 15.0;
 
 /// The complete view and title on paper: left, bottom, right and top relative to the view's centre.
 fn footprint(m: &Model, view: impl Key, scale: f64) -> Option<[f64; 4]> {
+    let view = m.guid(view);
     let P2(w, h) = size(m, view, scale)?;
-    if matches!(m.elements.get(view), Some(Element::Schedule(_))) {
+    if m.is_revit_legend(view) || matches!(m.elements.get(view), Some(Element::Schedule(_))) {
         return Some([-w / 2.0, -h / 2.0, w / 2.0, h / 2.0]);
     }
     let name = m.view_name(view).unwrap_or_default();
@@ -436,6 +447,12 @@ struct Table {
     rows: Vec<Vec<String>>,
     widths: Vec<f32>,
     totals: bool,
+    title_height: f32,
+    header_height: f32,
+    row_height: f32,
+    title_text: f32,
+    cell_text: f32,
+    padding: f32,
 }
 
 fn table_of(m: &Model, view: Option<Id>, sc: &Schedule) -> Table {
@@ -454,23 +471,41 @@ fn table_of(m: &Model, view: Option<Id>, sc: &Schedule) -> Table {
         }
         rows.push(row);
     }
+    let layout = sc.paper.as_ref();
     let headings: Vec<String> = t
         .columns
         .iter()
-        .map(|c| schedule::heading(m.units, &schedule::Column { heading: m.language.word(&c.heading).to_string(), kind: c.kind }))
-        .collect();
-    let widths = (0..headings.len())
-        .map(|i| {
-            let widest = headings.get(i).map_or(0.0, |c| font::width(c, CELL_TEXT));
-            rows.iter().filter_map(|r| r.get(i)).map(|c| font::width(c, CELL_TEXT)).fold(widest, f32::max) + 2.0 * PAD
+        .map(|c| {
+            let column = if layout.is_some() {
+                c.clone()
+            } else {
+                schedule::Column { heading: m.language.word(&c.heading).to_string(), kind: c.kind }
+            };
+            schedule::heading(m.units, &column)
         })
         .collect();
-    Table { headings, rows, widths, totals: t.totals.is_some() }
+    let px = |mm: f64| (mm * DENSITY) as f32;
+    let row_height = layout.map_or(ROW, |p| px(p.row));
+    let header_height = layout.map_or(ROW, |p| px(p.header));
+    let title_height = layout.map_or(TITLE_ROW, |p| px(p.title));
+    let cell_text = layout.map_or(CELL_TEXT, |_| (row_height * 0.63).min(CELL_TEXT));
+    let title_text = layout.map_or(TITLE_TEXT, |_| (title_height * 0.52).min(TITLE_TEXT));
+    let padding = layout.map_or(PAD, |_| (row_height * 0.25).min(PAD));
+    let widths = (0..headings.len())
+        .map(|i| {
+            if let Some(mm) = layout.and_then(|p| p.columns.get(i)) {
+                return px(*mm);
+            }
+            let widest = headings.get(i).map_or(0.0, |c| font::width(c, cell_text));
+            rows.iter().filter_map(|r| r.get(i)).map(|c| font::width(c, cell_text)).fold(widest, f32::max) + 2.0 * padding
+        })
+        .collect();
+    Table { headings, rows, widths, totals: t.totals.is_some(), title_height, header_height, row_height, title_text, cell_text, padding }
 }
 
 fn table_size(name: &str, t: &Table) -> (u32, u32) {
-    let width = t.widths.iter().sum::<f32>().max(2.0 * PAD + font::width(name, TITLE_TEXT));
-    (width.ceil() as u32, (TITLE_ROW + ROW * (t.rows.len() + 1) as f32).ceil() as u32)
+    let width = t.widths.iter().sum::<f32>().max(2.0 * t.padding + font::width(name, t.title_text));
+    (width.ceil() as u32, (t.title_height + t.header_height + t.row_height * t.rows.len() as f32).ceil() as u32)
 }
 
 /// Schedule `sc` as a ruled table from its top left corner at `(x, y)` px: its title, then its
@@ -484,18 +519,29 @@ fn table(d: &mut Drawing, m: &Model, view: Option<Id>, sc: &Schedule, (x, y): (f
         d.stroke(vec![a, b], pen, INK, None, false);
     };
     d.stroke(vec![(x, y), (x + w, y), (x + w, y + h), (x, y + h)], Pen::HEAVY, INK, None, true);
-    d.text(&sc.name, (x + w / 2.0, y + TITLE_ROW / 2.0), TITLE_TEXT, INK);
-    let top = y + TITLE_ROW;
-    rule(d, (x, top), (x + w, top), Pen::PROJECTION);
+    if t.title_height > 0.0 {
+        d.text(&sc.name, (x + w / 2.0, y + t.title_height / 2.0), t.title_text, INK);
+    }
+    let top = y + t.title_height;
+    if t.title_height > 0.0 {
+        rule(d, (x, top), (x + w, top), Pen::PROJECTION);
+    }
     let last = t.rows.len();
     for (i, cells) in std::iter::once(&t.headings).chain(&t.rows).enumerate() {
-        let row = top + ROW * i as f32;
+        if i == 0 && t.header_height == 0.0 {
+            continue;
+        }
+        let row = if i == 0 { top } else { top + t.header_height + t.row_height * (i - 1) as f32 };
         if i > 0 {
             rule(d, (x, row), (x + w, row), if i == 1 || (t.totals && i == last) { Pen::MEDIUM } else { Pen::FINE });
         }
         let mut left = x;
         for (text, width) in cells.iter().zip(&t.widths) {
-            d.text(text, (left + PAD + font::width(text, CELL_TEXT) / 2.0, row + ROW / 2.0), CELL_TEXT, INK);
+            let height = if i == 0 { t.header_height } else { t.row_height };
+            let size = t.cell_text.min(height * 0.8);
+            let ink = font::width(text, size);
+            let size = size * ((*width - 2.0 * t.padding).max(0.0) / ink.max(1.0)).min(1.0);
+            d.text(text, (left + t.padding + font::width(text, size) / 2.0, row + height / 2.0), size, INK);
             left += width;
         }
     }
@@ -595,6 +641,17 @@ fn view_into(
             panel::draw(d, m, ps, (ox, oy));
             return Some(false);
         }
+        Some(Element::Sheet(_)) if m.is_revit_legend(id) => {
+            let legend = draw(m, id)?;
+            for ((prim, owner), part) in legend.prims.into_iter().zip(legend.owners).zip(legend.parts) {
+                if let Some(owner) = owner {
+                    drawn.push((d.prims.len(), owner));
+                }
+                d.part(part);
+                d.push(prim.moved(ox, oy));
+            }
+            return Some(false);
+        }
         // Its name and its scale go under it, as any scaled view's do.
         Some(Element::RebarDetail(rd)) => {
             detail::draw(d, m, rd, view.scale, (ox, oy));
@@ -670,6 +727,31 @@ pub fn draw(m: &Model, id: impl Key) -> Option<Drawing> {
     draw_traced(m, id).map(|(d, _)| d)
 }
 
+/// Draw the original Revit label at its paper placement, offset with the viewport when it moves.
+/// A legacy sheet reference already includes its label in the underlying image.
+fn revit_label(d: &mut Drawing, m: &Model, viewport: Id, vp: &Viewport) -> bool {
+    let Some(source) = m.revit_source_of(viewport).filter(|o| o.category_id == -2000510) else { return false };
+    let Some(page) = m.revit_source.as_ref().and_then(|r| r.legend_sheets.values().find(|p| p.sheet == vp.sheet)) else { return true };
+    let Some(layout) = page.layout.as_ref().filter(|l| l["paperApplied"] == true) else { return true };
+    let Some(item) = layout["reference"]["viewports"].as_array().and_then(|v| v.iter().find(|item| item["id"] == source.element_id)) else {
+        return true;
+    };
+    let Some((lo, hi, center)) = (|| {
+        let [lo, hi]: [[f64; 3]; 2] = serde_json::from_value(item["labelBounds"].clone()).ok()?;
+        let center: [f64; 3] = serde_json::from_value(item["center"].clone()).ok()?;
+        (lo[0] < hi[0] && lo[1] < hi[1]).then_some((P2(lo[0], lo[1]), P2(hi[0], hi[1]), P2(center[0], center[1])))
+    })() else {
+        return true;
+    };
+    let name = m.view_name(vp.view).unwrap_or_default();
+    let from = lo + vp.at - center;
+    let width = hi.0 - lo.0;
+    let height = (hi.1 - lo.1).clamp(2.0, 7.0);
+    left(d, name, from + P2(0.0, height), fitted_height(name, 3.0, width));
+    left(d, &m.units.scale(vp.scale), from, 2.0);
+    true
+}
+
 /// [`draw`], with the place of each primitive an element on a view draws and the element (which its viewport owns, for a
 /// pick): how an export puts it on the element's layer.
 pub(crate) fn draw_traced(m: &Model, id: impl Key) -> Option<(Drawing, Vec<(usize, Id)>)> {
@@ -696,6 +778,9 @@ pub(crate) fn draw_traced(m: &Model, id: impl Key) -> Option<(Drawing, Vec<(usiz
         .map(|(_, v)| *v)
         .collect();
     title_block(&mut d, m, id, paper, &scaled);
+    d.own(None);
+    let mut raster_pixels = 0;
+    pictures(&mut d, m, sheet, false, &mut raster_pixels);
     let mut scene = None;
     let mut drawn = Vec::new();
     let work = Work::new();
@@ -710,6 +795,9 @@ pub(crate) fn draw_traced(m: &Model, id: impl Key) -> Option<(Drawing, Vec<(usiz
             continue;
         }
         d.part(Part::Projection);
+        if revit_label(&mut d, m, vid, vp) {
+            continue;
+        }
         // The title, under it: the view's name over a line, its scale under that.
         let name = m.view_name(vp.view).unwrap_or_default();
         let corner = d.view.mm((ox, oy + view.height as f32));
@@ -748,8 +836,29 @@ pub(crate) fn draw_traced(m: &Model, id: impl Key) -> Option<(Drawing, Vec<(usiz
         }
     }
     d.own(None);
+    pictures(&mut d, m, sheet, true, &mut raster_pixels);
     d.weigh(|_| true);
     Some((d, drawn))
+}
+
+fn pictures(d: &mut Drawing, m: &Model, sheet: &Sheet, front: bool, raster_pixels: &mut u64) {
+    // A reference can cover a whole A0 or ARCH E sheet. Cap total resampled pixels to one maximum-size sheet.
+    let limit = (crate::model::MAX_PAPER * DENSITY).ceil() as u64;
+    for placed in sheet.pictures.iter().filter(|p| p.front == front) {
+        let Some(picture) = m.images.get(&placed.picture) else { continue };
+        let [lo, hi] = placed.bounds;
+        let (x0, y0) = d.view.px(P2(lo.0, hi.1));
+        let (x1, y1) = d.view.px(P2(hi.0, lo.1));
+        let width = ((x1.round() - x0.round()) as u32).max(1);
+        let height = ((y1.round() - y0.round()) as u32).max(1);
+        let pixels = u64::from(width) * u64::from(height);
+        if *raster_pixels + pixels > limit * limit {
+            d.notes.push(format!("Picture {} exceeds the sheet's raster pixel limit", picture.name()));
+            continue;
+        }
+        *raster_pixels += pixels;
+        d.push(Prim::Image { at: (x0.round(), y0.round()), width, height, rgba: picture.rgba(width, height), ink: false });
+    }
 }
 
 #[cfg(test)]

@@ -84,6 +84,25 @@ fn a_duct_and_a_cable_tray_come_in_along_their_line_as_wide_and_deep_as_their_da
 }
 
 #[test]
+fn a_2024_tray_uses_the_section_that_matches_its_box_and_its_referenced_level() {
+    let mut p = base(2024);
+    for (id, depth) in [(300, 0.25_f64), (301, 0.5)] {
+        let mut payload = data([0.0, 6.0, 12.0], [10.0, 6.0, 12.0], 0.0, 0.0);
+        payload[80..88].copy_from_slice(&0.5_f64.to_le_bytes());
+        payload[88..96].copy_from_slice(&depth.to_le_bytes());
+        p.recs.push(Rec::new(id, CABLE_TRAYS).at([0.0, 5.75, 11.875, 10.0, 6.25, 12.125], &[10, u64::from(id)]));
+        p.data.push(Block { id, payload });
+    }
+    let i = import(&p);
+    let trays = runs(&i, "cabletray");
+    assert_eq!(trays.len(), 1);
+    assert_eq!(trays[0].level, level_named(&i, "Level 1"));
+    let t = &i.model.types.runs["cabletray"][&trays[0].type_name];
+    assert_eq!((t.width, t.depth), (152.4, 76.2));
+    assert!(i.skipped.iter().any(|note| note.contains("1 cable tray left out") && note.contains("301")));
+}
+
+#[test]
 fn a_duct_whose_data_holds_no_straight_line_is_left_out_and_listed() {
     let mut p = base(2019);
     element(&mut p, 300, DUCTS, [0.0, 0.0, 10.0], [20.0, 0.0, 10.0], 2.0, 1.0);

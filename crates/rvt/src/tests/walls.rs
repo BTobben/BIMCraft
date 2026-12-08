@@ -13,7 +13,7 @@ pub(super) fn import(p: &Project) -> Imported {
 /// The import, and what each element made was in the file.
 pub(super) fn import_with_origins(p: &Project) -> (Imported, std::collections::HashMap<Id, String>) {
     let mut r = crate::Revit::from_bytes(p.file(), crate::Limits::default()).unwrap();
-    crate::import::build(&mut r, "house").unwrap()
+    crate::import::build(&mut r, "house", None).unwrap()
 }
 
 pub(super) fn walls(i: &Imported) -> Vec<(Id, &Wall)> {
@@ -467,7 +467,7 @@ fn a_real_architectural_file_damaged_in_its_partition_is_an_error_or_fewer_walls
         }
         let got = crate::Revit::from_bytes(bytes, limits)
             .map_err(|e| e.to_string())
-            .and_then(|mut r| crate::import::build(&mut r, "x").map(|(i, _)| i));
+            .and_then(|mut r| crate::import::build(&mut r, "x", None).map(|(i, _)| i));
         if let Ok(i) = got {
             assert!(i.model.check().is_ok());
             assert!(walls(&i).len() <= walls(&whole).len() + 3, "round {round}");

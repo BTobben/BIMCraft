@@ -178,7 +178,7 @@ impl BimApp {
 
     /// The project with what its links build, which its views draw and snap to; the project itself where it links nothing.
     /// Made again only when the project changes.
-    fn linked_model(&mut self) -> Arc<Model> {
+    pub(crate) fn linked_model(&mut self) -> Arc<Model> {
         let model = Arc::clone(&self.session.model);
         if let Some((from, seen)) = &self.seen
             && Arc::ptr_eq(from, &model)

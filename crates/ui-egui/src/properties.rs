@@ -1962,6 +1962,28 @@ impl BimApp {
                 self.element_phasing(ui, &model, &ids);
             });
         }
+        if let [id] = ids.as_slice()
+            && let Some(source) = model.revit_source_of(*id)
+        {
+            ui.collapsing(t("Revit source"), |ui| {
+                ui.label(format!("ElementId {}", source.element_id));
+                if let Some(unique) = &source.unique_id {
+                    ui.label(format!("UniqueId {unique}"));
+                }
+                if let Some(name) = &source.type_name {
+                    ui.label(name);
+                }
+                if let Some(formulas) = model.revit_formulas(source).filter(|formulas| !formulas.is_empty()) {
+                    ui.collapsing(t("Revit formulas"), |ui| {
+                        for formula in formulas {
+                            if let (Some(name), Some(text)) = (formula["name"].as_str(), formula["formula"].as_str()) {
+                                ui.label(format!("{name} = {text}"));
+                            }
+                        }
+                    });
+                }
+            });
+        }
         if subject == Subject::Schedule {
             self.schedule_parameters(ui);
         }

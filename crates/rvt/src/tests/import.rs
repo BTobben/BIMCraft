@@ -168,20 +168,23 @@ fn counted(note: &str) -> Option<usize> {
 #[test]
 fn autodesks_2018_samples_come_in_through_the_readers_made_for_2023() {
     // Not workshared: the levels, walls, floors and columns of the structural sample, the levels and walls of the architectural one.
-    for path in super::samples_of("rst_basic_sample_project.rvt") {
-        let i = crate::import_path(&path, "x").unwrap();
-        let count = |category: &str| i.model.elements.values().filter(|e| e.category() == category).count();
-        assert_eq!([count("level"), count("wall"), count("floor"), count("structuralcolumn")], [9, 9, 4, 30], "{}", path.display());
-    }
-    for path in super::samples_of("rac_basic_sample_project.rvt") {
-        let i = crate::import_path(&path, "x").unwrap();
-        let count = |category: &str| i.model.elements.values().filter(|e| e.category() == category).count();
-        assert_eq!([count("level"), count("wall")], [6, 56], "{}", path.display());
-    }
-    for path in super::samples_of("rac_advanced_sample_project.rvt") {
-        let i = crate::import_path(&path, "x").unwrap();
-        let count = |category: &str| i.model.elements.values().filter(|e| e.category() == category).count();
-        assert_eq!([count("level"), count("wall")], [5, 180], "{}", path.display());
+    let cases: [(&str, &[(&str, usize)]); 3] = [
+        ("rst_basic_sample_project.rvt", &[("level", 9), ("wall", 9), ("floor", 4), ("structuralcolumn", 30)]),
+        ("rac_basic_sample_project.rvt", &[("level", 6), ("wall", 56)]),
+        ("rac_advanced_sample_project.rvt", &[("level", 5), ("wall", 180)]),
+    ];
+    for (name, counts) in cases {
+        for path in super::samples_of(name) {
+            let i = crate::import_path(&path, "x").unwrap();
+            // Autodesk also distributed earlier releases under these filenames.
+            if i.schema != "Revit 2018" {
+                continue;
+            }
+            for &(category, expected) in counts {
+                let count = i.model.elements.values().filter(|e| e.category() == category).count();
+                assert_eq!(count, expected, "{}: {category}", path.display());
+            }
+        }
     }
 }
 
@@ -221,4 +224,77 @@ fn what_an_element_was_in_the_file_is_told_as_its_kind_and_its_id() {
     assert_eq!(origin("Level 'Roof 2'"), Some(("level".to_string(), Err("'Roof 2'"))), "a level's name may end in a number");
     assert_eq!(origin("Wall"), None);
     assert_eq!(origin(""), None);
+}
+
+#[test]
+fn legacy_source_sample_keeps_lines_groups_and_shape_through_save_and_edit() {
+    use bimcraft_core::engine::Session;
+    use bimcraft_core::model::Model;
+    use bimcraft_core::revit_source::{CurveGeometry, CurveKind};
+    use serde_json::json;
+    use std::sync::Arc;
+
+    for path in super::samples_of("Tekening Setup.rvt") {
+        let imported = crate::import_path(&path, "source sample").unwrap();
+        let source = imported.model.revit_source.as_ref().unwrap();
+        let lines: Vec<_> = source.curves.values().filter(|curve| curve.kind == CurveKind::Model).collect();
+        let details: Vec<_> = source.curves.values().filter(|curve| curve.kind == CurveKind::Detail).collect();
+        assert_eq!((lines.len(), details.len()), (57, 8));
+        assert!(lines.iter().all(|c| c.plane_id == Some(167011) && c.style_id == Some(17794)));
+        assert!(
+            details
+                .iter()
+                .all(|c| c.view_id == Some(329287) && c.plane_id == Some(329293) && c.view_class.as_deref() == Some("DBViewLegend"))
+        );
+        assert!(lines.iter().chain(&details).all(|c| matches!(c.geometry, Some(CurveGeometry::Line { .. }))));
+        let Some(CurveGeometry::Line { start, end }) = source.curves[&313594].geometry else { panic!("no source line") };
+        assert!((start[0] - 27513.943).abs() < 0.002);
+        assert!((end[1] - -48143.721).abs() < 0.002);
+        assert_eq!(source.groups.len(), 45);
+        assert!(source.groups.values().all(|g| g.members.len() == 1 && g.type_id.is_some()));
+        assert_eq!(source.groups[&195994].members, [195429]);
+        assert_eq!(imported.model.elements.values().filter(|e| matches!(e, Element::ModelGroup(_))).count(), 45);
+        let furniture: Vec<_> = source.elements.values().filter(|e| e.category.as_deref() == Some("Furniture")).collect();
+        assert_eq!(furniture.len(), 244);
+        assert!(furniture.iter().all(|e| e.family_id.is_some() && e.family.is_some() && e.type_id.is_some()));
+        assert!(furniture.iter().all(|e| e.notes.iter().any(|note| note.contains("with its type's shape"))));
+
+        let (window, host) = imported
+            .model
+            .elements
+            .iter()
+            .find_map(|(&id, e)| match e {
+                Element::Window(_) => imported.model.host_of(id).map(|host| (id, host)),
+                _ => None,
+            })
+            .unwrap();
+        let origin = imported.model.revit_source_of(window).unwrap().clone();
+        assert_eq!(origin.host_id, Some(imported.model.revit_source_of(host).unwrap().element_id));
+        let mut session = Session::new();
+        session.model = Arc::new(imported.model);
+        session.execute("move", &json!({ "ids": [host], "by": [1, 0] })).unwrap();
+        let saved = serde_json::to_string(&*session.model).unwrap();
+        let restored = Model::from_json(&saved).unwrap();
+        assert_eq!(restored.revit_source_of(window), Some(&origin));
+        let original = session.model.revit_source.as_ref().unwrap();
+        let reloaded = restored.revit_source.as_ref().unwrap();
+        assert_eq!(reloaded.document, original.document);
+        assert_eq!(reloaded.elements, original.elements);
+        assert_eq!(reloaded.groups, original.groups);
+        assert_eq!(reloaded.curves.len(), original.curves.len());
+        for (&id, curve) in original.curves.iter().filter(|(_, c)| c.kind != CurveKind::Sketch) {
+            let other = &reloaded.curves[&id];
+            assert_eq!(other.kind, curve.kind);
+            assert_eq!(other.plane_id, curve.plane_id);
+            assert_eq!(other.style_id, curve.style_id);
+            assert_eq!(other.view_id, curve.view_id);
+            let points = |curve: &Option<CurveGeometry>| match curve {
+                Some(CurveGeometry::Line { start, end }) => [*start, *end],
+                _ => panic!("missing line {id}"),
+            };
+            for (p, q) in points(&curve.geometry).iter().flatten().zip(points(&other.geometry).iter().flatten()) {
+                assert!((p - q).abs() < 1e-8, "source line {id}: {p} != {q}");
+            }
+        }
+    }
 }

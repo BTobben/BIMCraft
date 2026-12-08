@@ -10,12 +10,13 @@
 //! hands back streams as bytes, the stored ones ([`Revit::read_stream`]) or inflated ([`Revit::inflate`],
 //! [`Revit::inflate_all`]).
 
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 
 use crate::error::{Error, Result};
 use crate::gzip::{self, Fail, Inflated};
+use crate::partition::{self, PartitionStats};
 
 /// The 8 bytes every Compound File starts with.
 const SIGNATURE: [u8; 8] = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1];
@@ -51,6 +52,7 @@ impl<T: Read + Seek> Source for T {}
 /// An open Revit file.
 pub struct Revit {
     file: cfb::CompoundFile<Box<dyn Source>>,
+    size: u64,
     /// Every stream, by path without the leading slash, with the size its directory entry declares; sorted.
     streams: Vec<(String, u64)>,
     limits: Limits,
@@ -65,14 +67,29 @@ impl std::fmt::Debug for Revit {
 impl Revit {
     /// Opens the file at `path`. Only its container is read now; streams are read when asked for.
     pub fn open(path: &Path, limits: Limits) -> Result<Self> {
+        Self::open_file(path, limits, false).map(|(revit, _)| revit)
+    }
+
+    pub(crate) fn open_for_import(path: &Path, limits: Limits) -> Result<(Self, Option<String>)> {
+        Self::open_file(path, limits, true)
+    }
+
+    fn open_file(path: &Path, limits: Limits, fingerprint: bool) -> Result<(Self, Option<String>)> {
         let named = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
         let meta = std::fs::metadata(path).map_err(named)?;
         if meta.is_dir() {
             return Err(Error::Io(format!("{}: is a folder, not a Revit file", path.display())));
         }
         check_size(meta.len(), &limits)?;
-        let file = std::fs::File::open(path).map_err(named)?;
-        Self::new(Box::new(std::io::BufReader::new(file)), meta.len(), limits)
+        let mut file = std::io::BufReader::new(std::fs::File::open(path).map_err(named)?);
+        let fingerprint = if fingerprint {
+            let hash = crate::source::fingerprint(&mut file, limits.max_file)?;
+            file.rewind().map_err(named)?;
+            Some(hash)
+        } else {
+            None
+        };
+        Self::new(Box::new(file), meta.len(), limits).map(|revit| (revit, fingerprint))
     }
 
     /// Opens a file already in memory.
@@ -99,7 +116,7 @@ impl Revit {
         let file = guarded(|| cfb::OpenOptions::new().open_with(source))
             .map_err(|e| Error::Damaged(format!("the Compound File container is damaged: {e}")))?;
         let streams = list(&file, &limits)?;
-        let revit = Self { file, streams, limits };
+        let revit = Self { file, size, streams, limits };
         if revit.stream_len(BASIC_FILE_INFO).is_none() {
             return Err(Error::NotRevit(format!(
                 "this is a Compound File but not a Revit one: it has no {BASIC_FILE_INFO} stream (its streams: {})",
@@ -117,6 +134,23 @@ impl Revit {
     /// The stored size a stream's directory entry declares.
     pub fn stream_len(&self, name: &str) -> Option<u64> {
         self.streams.iter().find(|(n, _)| n == name).map(|&(_, len)| len)
+    }
+
+    pub(crate) fn beyond_whole_stream_limit(&self, name: &str) -> bool {
+        self.stream_len(name).is_some_and(|size| size > self.limits.max_stream)
+    }
+
+    pub(crate) fn check_geometry_partitions(&self) -> Result<()> {
+        if let Some((name, size)) =
+            self.streams.iter().find(|(name, size)| name.starts_with("Partitions/") && *size > self.limits.max_stream)
+        {
+            return Err(Error::TooBig {
+                what: format!("geometry needs partition {name}, which is {size} stored bytes"),
+                size: *size,
+                limit: self.limits.max_stream,
+            });
+        }
+        Ok(())
     }
 
     /// A stream's bytes as stored (pages and all).
@@ -156,6 +190,22 @@ impl Revit {
     pub fn inflate_all(&mut self, name: &str) -> Result<Inflated> {
         let data = self.unpaged(name)?;
         gzip::inflate_members(&data, self.limits.max_inflated).map_err(|f| self.failure(name, f))
+    }
+
+    /// Writes a partition's inflated bytes in order, bounding the output by `limit` without allocating a whole stream.
+    pub fn copy_partition(&mut self, name: &str, output: &mut impl Write, limit: usize) -> Result<PartitionStats> {
+        if !name.strip_prefix("Partitions/").is_some_and(|part| !part.is_empty() && !part.contains('/')) {
+            return Err(Error::Format(format!("{name} is not a Revit partition stream")));
+        }
+        let declared = self.stream_len(name).ok_or_else(|| Error::NoStream(name.into()))?;
+        if declared > self.size {
+            return Err(Error::Damaged(format!("partition {name} declares {declared} bytes in a {}-byte file", self.size)));
+        }
+        guarded(|| {
+            let stream = self.file.open_stream(format!("/{name}"))?;
+            Ok(partition::copy_stream(stream, declared, name, output, limit))
+        })
+        .map_err(|error| Error::Damaged(format!("stream {name} cannot be read: {error}")))?
     }
 
     fn unpaged(&mut self, name: &str) -> Result<Vec<u8>> {

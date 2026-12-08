@@ -59,6 +59,13 @@ pub(crate) fn element_data(buf: &[u8], tags: &Tags, wide: bool, wanted: &BTreeSe
     each_data(buf, tags, wide, wanted, WINDOW, |id, bytes| out.entry(id).or_default().push(Copy { partition, bytes: bytes.to_vec() }));
 }
 
+/// Bounded data for relation and curve records, whose data can run into a different object.
+pub(crate) fn source_data(buf: &[u8], tags: &Tags, wide: bool, wanted: &BTreeSet<u32>, partition: u32, out: &mut Data) {
+    each_data(buf, tags, wide, wanted, 8192, |id, bytes| {
+        out.entry(id).or_default().push(Copy { partition, bytes: bytes.to_vec() });
+    });
+}
+
 /// The placement of each of the `wanted` family instances in a partition, read from the first [`crate::placement::WINDOW`] bytes of
 /// its data, which are never copied: an instance's placement is all a component needs of its data, and a project has thousands.
 pub(crate) fn element_placements(
@@ -203,11 +210,11 @@ pub(crate) fn column_bottoms(nodes: BTreeMap<u32, Vec<Node>>, targets: &BTreeMap
         .collect()
 }
 
-const ROOM_NUMBER: i64 = -1_006_901;
-const ROOM_NAME: i64 = -1_006_900;
+pub(crate) const ROOM_NUMBER: i64 = -1_006_901;
+pub(crate) const ROOM_NAME: i64 = -1_006_900;
 const ROOM_WINDOW: usize = 0x400;
 
-fn counted(buf: &[u8], at: usize, limit: usize) -> Option<(String, usize)> {
+pub(crate) fn counted(buf: &[u8], at: usize, limit: usize) -> Option<(String, usize)> {
     let n = usize::try_from(u32_at(buf, at)?).ok().filter(|&n| n <= limit)?;
     let bytes = buf.get(at + 4..at + 4 + 2 * n)?;
     let text = String::from_utf16(&bytes.as_chunks::<2>().0.iter().map(|u| u16::from_le_bytes(*u)).collect::<Vec<_>>()).ok()?;

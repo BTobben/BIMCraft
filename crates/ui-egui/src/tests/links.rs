@@ -44,6 +44,23 @@ fn a_linked_model_is_drawn_in_the_plan_and_the_plan_cannot_pick_it() {
 }
 
 #[test]
+fn a_linked_model_is_drawn_in_a_plan_viewport_on_its_sheet() {
+    let path = shell("sheet");
+    let mut h = app(r#"sheet {"number":"L1"}
+place {"sheet":"L1","view":"Level 1","at":[120,90],"scale":100}"#);
+    let sheet = ids(&h, "sheet")[0];
+    let primitives = |h: &Harness<BimApp>| h.state().paper.drawn.as_ref().unwrap().2.prims.len();
+    h.state_mut().open_sheet(Sheet::Paper(sheet));
+    h.run();
+    let without_link = primitives(&h);
+    h.state_mut().link_path(&path);
+    h.state_mut().open_sheet(Sheet::Paper(sheet));
+    h.run();
+    let _ = std::fs::remove_file(&path);
+    assert!(primitives(&h) > without_link);
+}
+
+#[test]
 fn the_project_browser_lists_linked_models_and_a_click_selects_one_for_properties() {
     let path = shell("browser");
     let mut h = app("");

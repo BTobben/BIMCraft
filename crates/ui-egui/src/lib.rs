@@ -2463,6 +2463,7 @@ impl BimApp {
                 self.active_3d().and_then(|id| self.session.model.view_name(id).map(String::from)).unwrap_or_else(|| "{3D}".into())
             }
             Sheet::Section(id) => self.session.model.view_name(id).map_or_else(|| "Section".into(), String::from),
+            Sheet::Paper(id) if self.session.model.is_revit_legend(id) => self.session.model.view_name(id).unwrap_or_default().into(),
             Sheet::Paper(id) => self.session.model.sheet(id).map_or_else(|| "Sheet".into(), |s| format!("{} - {}", s.number, s.name)),
             Sheet::Schedule(cat) => match schedule::standard(&self.session.model, cat) {
                 (Some(_), sc) => sc.name,
@@ -2488,6 +2489,7 @@ impl BimApp {
             Sheet::Section(id) if matches!(self.session.model.elements.get(id), Some(Element::Elevation(_))) => "Elevation",
             Sheet::Section(id) if matches!(self.session.model.elements.get(id), Some(Element::DetailView(_))) => msg!("Callout"),
             Sheet::Section(_) => "Section",
+            Sheet::Paper(id) if self.session.model.is_revit_legend(id) => msg!("Legend"),
             Sheet::Paper(_) => "Sheet",
             Sheet::Table(id) if matches!(self.session.model.elements.get(id), Some(Element::PanelSchedule(_))) => "Panel Schedule",
             Sheet::Table(id) if matches!(self.session.model.elements.get(id), Some(Element::RebarDetail(_))) => "Reinforcement Detail",
@@ -7296,7 +7298,9 @@ impl BimApp {
             (Sheet::View3D, Tool::AddPoint | Tool::AddSplitLine(_) | Tool::Attach | Tool::Trim(_) | Tool::TrimTo { .. }) => {}
             (Sheet::View3D, Tool::Paste) => return msg!("Click on the work plane where the pasted elements go. Esc cancels."),
             // A paste follows the cursor in these views as in a plan; a section's level lines are picked.
-            (Sheet::Section(_) | Sheet::Paper(_), Tool::Paste) | (Sheet::Section(_), Tool::PickLevel) => {}
+            (Sheet::Section(_) | Sheet::Paper(_), Tool::Paste)
+            | (Sheet::Section(_), Tool::PickLevel)
+            | (Sheet::Paper(_), Tool::DetailGroup) => {}
             (Sheet::View3D | Sheet::Section(_) | Sheet::Paper(_), _) => {
                 return msg!("This tool works in plan views: open one from the Project Browser.");
             }
@@ -7776,7 +7780,11 @@ impl BimApp {
                     ScrollArea::both().show(ui, |ui| {
                         Grid::new(("schedule", &sc.name)).with_row_color(row_color).spacing(vec2(28.0, 6.0)).show(ui, |ui| {
                             for c in &table.columns {
-                                let heading = schedule::Column { heading: t(&c.heading).to_string(), kind: c.kind };
+                                let heading = if sc.paper.is_some() {
+                                    c.clone()
+                                } else {
+                                    schedule::Column { heading: t(&c.heading).to_string(), kind: c.kind }
+                                };
                                 ui.label(RichText::new(schedule::heading(units, &heading)).strong());
                             }
                             ui.end_row();

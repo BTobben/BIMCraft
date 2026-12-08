@@ -183,12 +183,13 @@ other_files(
         "link",
         ui_msg!("Link Model"),
         &["LK"],
-        "{path, name?, at?: [x, y], angle?: degrees, by?: manual|base|shared, location?} another project (.bimc, .bimcraft or .ifc) \
+        "{path, name?, at?: [x, y], angle?: degrees, by?: manual|base|shared, location?, reuse_loaded?: bool} another project (.bimc, .bimcraft or .ifc) \
          shown in this one as a reference that \
          can't be edited, as Revit's Link Revit: its walls, floors, roofs, columns, stairs and the rest of what it builds are \
          drawn in the plans, sections and 3D views, halftone, and snapped to; nothing of it is selected, scheduled, checked or \
          exported. It stands with its origin at `at` (default [0, 0]) turned `angle` about it; its levels stand at their own \
-         elevations, on this project's levels at the same height. `path` is read now and again by `reload`, and kept as given: \
+         elevations, on this project's levels at the same height. `path` is read now and again by `reload`. Use `reuse_loaded` to place \
+         another instance of the copy already loaded from that path. The path is kept as given: \
          a relative one is relative to this project's file. `name` defaults to the file's. `by: base` puts its Project Base Point \
          on this project's (turned `angle` about it, and raised to it); `by: shared` stands it where its shared coordinates say \
          (its active location, or `location`), by this project's active location: worked out each time it is drawn, never \
@@ -5075,7 +5076,7 @@ pub fn element_json_with(m: &Model, id: Id, rooms: &crate::rooms::Rooms) -> Valu
             extra.insert("level".into(), json!(m.level_of(e)));
         }
         Element::FilledRegion(r) => {
-            let area = sketch::solve(&r.sketch).map_or(0.0, |p| p.area());
+            let area = crate::fills::region_profile(&r.sketch).map_or(0.0, |p| p.area());
             extra.insert("area_m2".into(), json!(m2(area)));
             extra.insert("level".into(), json!(m.level_of(e)));
             extra.insert("pattern_origin".into(), json!(r.pattern_origin));
@@ -5599,7 +5600,11 @@ fn relink(s: &mut Session) -> Vec<Value> {
 fn link_model(s: &mut Session, p: &Value) -> R {
     let c = "link";
     let path = string(c, p, "path")?.ok_or_else(|| bad(c, "`path` is required"))?;
-    let other = read_link(s, &path).map_err(|e| bad(c, e))?;
+    let loaded = flag(c, p, "reuse_loaded")?.then(|| s.model.loaded.get(&path)).flatten();
+    let other = match loaded {
+        Some(model) => Arc::clone(model),
+        None => read_link(s, &path).map_err(|e| bad(c, e))?,
+    };
     let name = match string(c, p, "name")? {
         Some(n) => n,
         None => Path::new(&path).file_stem().map_or_else(|| "Link".into(), |f| f.to_string_lossy().into_owned()),
@@ -17028,7 +17033,7 @@ fn new_sheet(s: &mut Session, p: &Value) -> R {
         Some(v) => field_values(c, "fields", v, &BTreeMap::new())?,
         None => BTreeMap::new(),
     };
-    let id = s.model_mut().insert(Element::Sheet(Sheet { number: number.clone(), name, size, title_block, fields }));
+    let id = s.model_mut().insert(Element::Sheet(Sheet { number: number.clone(), name, size, title_block, fields, ..Sheet::default() }));
     Ok(json!({"id": id, "number": number}))
 }
 
@@ -17540,6 +17545,16 @@ fn material(s: &mut Session, p: &Value) -> R {
 fn prune_images(m: &mut Model) {
     let mut used: BTreeSet<String> = m.materials.values().flat_map(crate::model::Material::pictures).map(|t| t.image.clone()).collect();
     used.extend(m.title_blocks.values().flat_map(|t| t.logos.iter().map(|l| l.image.clone())));
+    used.extend(
+        m.elements
+            .values()
+            .filter_map(|e| match e {
+                Element::Sheet(sh) => Some(&sh.pictures),
+                _ => None,
+            })
+            .flatten()
+            .map(|p| p.picture.clone()),
+    );
     m.images.retain(|id, _| used.contains(id));
 }
 
@@ -24130,7 +24145,7 @@ fn curve_param(c: &str, p: &Value) -> Result<crate::curves::Curve, String> {
     let given = f.curve().map_err(|e| bad(c, e))?;
     given.check("the line").map_err(|e| bad(c, e))?;
     let curve = rounded(given);
-    curve.check("the line").map_err(|e| bad(c, e))?;
+    DetailLine::check_curve(&curve, "the line").map_err(|e| bad(c, e))?;
     Ok(curve)
 }
 
@@ -24488,7 +24503,7 @@ fn filled_region(s: &mut Session, p: &Value) -> R {
     only(c, p, &["sketch", "view", "level", "type", "line_style"])?;
     let m = &s.model;
     let lines = sketch_param(c, p, "sketch", &[])?.ok_or_else(|| bad(c, "`sketch`, its outlines' lines, is required"))?;
-    let profile = sketch::solve(&lines)
+    let profile = crate::fills::region_profile(&lines)
         .map_err(|e| bad(c, format!("the sketch doesn't close into loops: {}", sketch::say(&e, &sketch::namer(&lines)))))?;
     let view = view_param(c, m, p, true)?;
     // Solid Black, in the project's language or in English, or its first type.

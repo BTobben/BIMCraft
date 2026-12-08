@@ -6315,7 +6315,7 @@ fn override_patterns(d: &mut Drawing, m: &Model, pieces: &[Vec<P2>], cut: bool, 
 /// their style, unless it has none. A sketch that doesn't close draws nothing.
 pub(crate) fn filled_region(d: &mut Drawing, m: &Model, r: &FilledRegion) {
     let Some(t) = m.region_types.get(&r.type_name) else { return };
-    let Ok(profile) = crate::sketch::solve(&r.sketch) else { return };
+    let Ok(profile) = crate::fills::region_profile(&r.sketch) else { return };
     let part = std::mem::replace(&mut d.part, Part::Pattern);
     // A view's override of the type's foreground or background replaces that layer's pattern and colour.
     let over = pattern_style(d, false);

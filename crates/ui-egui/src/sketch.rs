@@ -741,7 +741,7 @@ impl BimApp {
         let nested = {
             let Some(sk) = &self.sketch else { return };
             if let Of::Floor(level) = sk.of {
-                solver::solve(&sk.lines).ok().filter(|p| p.regions.len() > 1).map(|p| {
+                bimcraft_core::fills::region_profile(&sk.lines).ok().filter(|p| p.regions.len() > 1).map(|p| {
                     let regions: Vec<(Vec<P2>, Vec<Vec<P2>>)> = p.regions.iter().map(|r| (r.outer.clone(), r.holes.clone())).collect();
                     (level, sk.surface, regions)
                 })
@@ -814,7 +814,8 @@ impl BimApp {
             Of::Edit(id) => matches!(self.session.model.elements.get(id), Some(Element::FilledRegion(_))),
             _ => false,
         };
-        let solved = if many { solver::solve(&sk.lines).map(|_| ()) } else { solver::solve_one(&sk.lines).map(|_| ()) };
+        let solved =
+            if many { bimcraft_core::fills::region_profile(&sk.lines).map(|_| ()) } else { solver::solve_one(&sk.lines).map(|_| ()) };
         if let Err(problems) = solved {
             sk.wrong = problems.iter().flat_map(Problem::lines).collect();
             self.status = Status { text: friendly(&problems, &sk.lines, self.session.model.units), error: true };

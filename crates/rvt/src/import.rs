@@ -87,6 +87,7 @@ pub(crate) struct Import {
     pub skipped: Vec<String>,
     /// Each element made, and what it was in the file (`Wall 423099`), for the notes that say why one was dropped.
     pub from: HashMap<Id, String>,
+    pub source_ids: BTreeMap<Id, u32>,
     /// The model's level for each Revit level.
     pub levels: HashMap<u32, Guid>,
     /// The model's wall for each Revit wall made, and the walls left out for having no layers (curtain walls): hosts of doors.
@@ -103,6 +104,23 @@ pub(crate) struct Import {
 }
 
 impl Import {
+    /// Record the identity when the element is made, independently of its human-readable description.
+    pub fn made(&mut self, id: Id, source_id: u32, description: String) {
+        self.source_ids.insert(id, source_id);
+        self.from.insert(id, description);
+    }
+
+    pub(crate) fn object_notes(&self) -> BTreeMap<u32, BTreeSet<String>> {
+        let mut notes: BTreeMap<u32, BTreeSet<String>> = BTreeMap::new();
+        for ((left, _, reason), ids) in &self.groups {
+            if !left {
+                for id in ids {
+                    notes.entry(*id).or_default().insert(reason.clone());
+                }
+            }
+        }
+        notes
+    }
     /// A `kind` (`wall`) of Revit id `id` is left out, for `reason`.
     pub fn left_out(&mut self, kind: &str, id: u32, reason: &str) {
         self.groups.entry((true, kind.to_string(), reason.to_string())).or_default().push(id);
@@ -156,6 +174,7 @@ pub(crate) struct Facts {
     pub symbols: BTreeMap<i64, BTreeSet<u32>>,
     /// The box of each family symbol (its envelope in the family's own axes), by id, as its newest record has it.
     pub symbol_boxes: BTreeMap<u32, [f64; 6]>,
+    pub symbol_classes: BTreeMap<u32, u16>,
     /// Each project level's elevation in feet, by Revit id.
     pub elevations: BTreeMap<u32, f64>,
 }
@@ -164,15 +183,20 @@ impl Facts {
     fn of(s: Survey) -> (Facts, Inventory) {
         let mut current: BTreeMap<u32, Record> = BTreeMap::new();
         let mut symbols: BTreeMap<i64, BTreeSet<u32>> = BTreeMap::new();
+        let mut symbol_classes = BTreeMap::new();
         let mut symbol_boxes: BTreeMap<u32, ((u32, usize), [f64; 6])> = BTreeMap::new();
         for r in s.records.iter().filter(|r| !r.placed) {
             symbols.entry(r.category).or_default().insert(r.id);
             if symbol_boxes.get(&r.id).is_none_or(|(held, _)| *held < (r.partition, r.offset)) {
+                symbol_classes.insert(r.id, r.class_tag);
                 symbol_boxes.insert(r.id, ((r.partition, r.offset), r.bbox));
             }
         }
         let symbol_boxes = symbol_boxes.into_iter().map(|(id, (_, b))| (id, b)).collect();
-        for r in s.records.into_iter().filter(|r| r.placed && (has_volume(r) || r.category == floors::OST_SKETCH_LINES)) {
+        for r in s.records.into_iter().filter(|r| {
+            r.placed
+                && (has_volume(r) || matches!(r.category, floors::OST_SKETCH_LINES | crate::source::OST_LINES | crate::source::OST_GROUPS))
+        }) {
             // The copy with the greatest height is the element's whole body; a tie goes to the newest.
             let key = |r: &Record| (r.extent()[2].to_bits(), r.partition, r.offset);
             if current.get(&r.id).is_none_or(|held| key(held) < key(&r)) {
@@ -189,7 +213,21 @@ impl Facts {
             }
         }
         let elevations = s.inventory.levels.iter().map(|l| (l.id, l.elevation_feet)).collect();
-        (Facts { release: s.release, tags: s.tags, ids: s.ids, current, types, materials, symbols, symbol_boxes, elevations }, s.inventory)
+        (
+            Facts {
+                release: s.release,
+                tags: s.tags,
+                ids: s.ids,
+                current,
+                types,
+                materials,
+                symbols,
+                symbol_boxes,
+                symbol_classes,
+                elevations,
+            },
+            s.inventory,
+        )
     }
 
     /// The current records of a category.
@@ -204,11 +242,13 @@ fn has_volume(r: &Record) -> bool {
 }
 
 /// The categories whose records the first pass keeps.
-const CATEGORIES: [i64; 15] = [
+const CATEGORIES: [i64; 17] = [
     walls::OST_WALLS,
     floors::OST_FLOORS,
     floors::OST_CEILINGS,
     floors::OST_SKETCH_LINES,
+    crate::source::OST_LINES,
+    crate::source::OST_GROUPS,
     openings::OST_DOORS,
     openings::OST_WINDOWS,
     columns::OST_COLUMNS,
@@ -224,27 +264,30 @@ const CATEGORIES: [i64; 15] = [
 
 /// Reads the Revit project in `bytes` into a model named after its title (or `name`).
 pub fn import(bytes: &[u8], name: &str) -> Result<Imported, String> {
-    let mut revit = Revit::from_bytes(bytes.to_vec(), Limits::default()).map_err(|e| e.to_string())?;
-    build(&mut revit, name).map(|(i, _)| i)
+    let limits = Limits::default();
+    let fingerprint = Some(crate::source::fingerprint(bytes, limits.max_file).map_err(|e| e.to_string())?);
+    let mut revit = Revit::from_bytes(bytes.to_vec(), limits).map_err(|e| e.to_string())?;
+    build(&mut revit, name, fingerprint).map(|(i, _)| i)
 }
 
 /// Reads the Revit project at `path`, from disk (a large file is not held in memory twice).
 pub fn import_path(path: &Path, name: &str) -> Result<Imported, String> {
-    let mut revit = Revit::open(path, Limits::default()).map_err(|e| e.to_string())?;
-    build(&mut revit, name).map(|(i, _)| i)
+    let (mut revit, fingerprint) = Revit::open_for_import(path, Limits::default()).map_err(|e| e.to_string())?;
+    build(&mut revit, name, fingerprint).map(|(i, _)| i)
 }
 
 /// [`import_path`], and what each element made was in the file (`Wall 423099`): for checking an import against another
 /// reader's export of the same file.
 #[doc(hidden)]
 pub fn import_path_with_origins(path: &Path, name: &str) -> Result<(Imported, HashMap<Id, String>), String> {
-    let mut revit = Revit::open(path, Limits::default()).map_err(|e| e.to_string())?;
-    build(&mut revit, name)
+    let (mut revit, fingerprint) = Revit::open_for_import(path, Limits::default()).map_err(|e| e.to_string())?;
+    build(&mut revit, name, fingerprint)
 }
 
 /// The import, and what each element made was in the file.
-pub(crate) fn build(revit: &mut Revit, name: &str) -> Result<(Imported, HashMap<Id, String>), String> {
+pub(crate) fn build(revit: &mut Revit, name: &str, fingerprint: Option<String>) -> Result<(Imported, HashMap<Id, String>), String> {
     let e = |e: crate::Error| e.to_string();
+    revit.check_geometry_partitions().map_err(e)?;
     let survey = revit.survey(&|c| CATEGORIES.contains(&c) || generic::reads(c)).map_err(e)?;
     let title = revit.document_atom().ok().flatten().and_then(|a| a.title).filter(|t| !t.trim().is_empty());
     let mut m = Model::new(&clip(title.as_deref().unwrap_or(name)));
@@ -254,6 +297,7 @@ pub(crate) fn build(revit: &mut Revit, name: &str) -> Result<(Imported, HashMap<
         model: m,
         skipped: Vec::new(),
         from: HashMap::new(),
+        source_ids: BTreeMap::new(),
         levels: HashMap::new(),
         walls: HashMap::new(),
         curtain: BTreeSet::new(),
@@ -263,6 +307,7 @@ pub(crate) fn build(revit: &mut Revit, name: &str) -> Result<(Imported, HashMap<
         looks: BTreeMap::new(),
     };
     let release = survey.release;
+    let document = crate::source::document(revit, cx.model.name.clone(), release, fingerprint);
     let (facts, inv) = Facts::of(survey);
     levels(&mut cx, &inv);
     unread(&mut cx, &inv);
@@ -276,6 +321,7 @@ pub(crate) fn build(revit: &mut Revit, name: &str) -> Result<(Imported, HashMap<
     pipes::wanted(&facts, &mut wants.data);
     ducts::wanted(&facts, &mut wants.data);
     generic::wanted(&facts, &mut wants);
+    crate::source::wanted(&facts, &mut wants);
     let gathered = revit.gather(release, &facts.tags, &facts.ids, &wants).map_err(e)?;
     cx.looks = gathered.looks.iter().filter_map(|(id, l)| Some((gathered.materials.get(id)?.clone(), *l))).collect();
     walls::import(&mut cx, &facts, &gathered);
@@ -289,8 +335,8 @@ pub(crate) fn build(revit: &mut Revit, name: &str) -> Result<(Imported, HashMap<
     ducts::import(&mut cx, &facts, &gathered);
     framing::import(&mut cx, &facts);
     generic::import(&mut cx, &facts, &gathered, &inv);
-    let from = cx.from.clone();
-    finish(cx, format!("Revit {release}")).map(|i| (i, from))
+    crate::source::capture(&mut cx, document, &facts, &gathered, &inv);
+    finish(cx, format!("Revit {release}"), &facts)
 }
 
 /// Walls whose tops follow a roof: a wall's record names the roof it is attached to with the levels it is constrained to, so its top
@@ -343,7 +389,7 @@ fn levels(cx: &mut Import, inv: &Inventory) {
     for l in &inv.levels {
         let name = fresh(&mut taken, &l.name);
         let id = cx.model.insert(Element::Level(Level::new(name, mm(l.elevation_feet))));
-        cx.from.insert(id, format!("Level '{}'", l.name));
+        cx.made(id, l.id, format!("Level '{}'", l.name));
         cx.levels.insert(l.id, cx.model.guid(id));
     }
     if inv.levels.is_empty() {
@@ -387,7 +433,7 @@ fn unread(cx: &mut Import, inv: &Inventory) {
 }
 
 /// What breaks a rule is left out with the rule (a wall takes its doors and windows along), then the model is checked once more.
-fn finish(mut cx: Import, schema: String) -> Result<Imported, String> {
+fn finish(mut cx: Import, schema: String, facts: &Facts) -> Result<(Imported, HashMap<Id, String>), String> {
     cx.model.adopt_materials();
     // Each material the model makes of the file's takes its look: its shading colour, and how much shows through it, in percent.
     for (name, look) in &cx.looks {
@@ -444,6 +490,14 @@ fn finish(mut cx: Import, schema: String) -> Result<Imported, String> {
             cx.note(&kind, n, &format!("its shape does not build ({why}): it comes in level"));
         }
     }
+    crate::source::install_groups(&mut cx, facts);
+    let notes = cx.object_notes();
+    if let Some(source) = &mut cx.model.revit_source {
+        for object in source.elements.values_mut() {
+            object.notes = notes.get(&object.element_id).into_iter().flatten().cloned().collect();
+        }
+        source.elements.retain(|guid, _| cx.model.elements.id(*guid).is_some());
+    }
     cx.tell();
-    Ok(Imported { model: cx.model, schema, skipped: cx.skipped, moved: None })
+    Ok((Imported { model: cx.model, schema, skipped: cx.skipped, moved: None }, cx.from))
 }

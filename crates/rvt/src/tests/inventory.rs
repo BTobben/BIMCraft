@@ -64,6 +64,39 @@ fn records_that_run_across_gzip_members_are_found_whole() {
 }
 
 #[test]
+fn a_disk_inventory_owns_each_frame_once_even_across_a_read_window() {
+    for release in [2023, 2024] {
+        let wide = release >= 2024;
+        let mut p = project(release);
+        p.members = 5;
+        let mut partition = p.partition_bytes();
+        let marker = [12, 0, 0xff, 0xff, 0xff, 0xff, 13, 0];
+        let second_marker = memchr::memmem::find_iter(&partition, &marker).nth(1).unwrap();
+        let (size_at, trailer) = if wide { (8, 16) } else { (4, 12) };
+        let size = crate::records::u32_at(&partition, size_at).unwrap() as usize;
+        let pad = (8 << 20) - second_marker - 3;
+        let enlarged = (size + pad) as u32;
+        partition[size_at..size_at + 4].copy_from_slice(&enlarged.to_le_bytes());
+        partition[size + trailer - 4..size + trailer].copy_from_slice(&enlarged.to_le_bytes());
+        let mut padding = noise(100_000);
+        padding.resize(pad, 0x24);
+        partition.splice(size..size, padding);
+        let file = p.file_from(&partition);
+        let mut unbounded = Revit::from_bytes(file.clone(), Limits::default()).unwrap();
+        let full = unbounded.survey(&|_| true).unwrap();
+        let mut bounded = Revit::from_bytes(file, Limits { max_stream: 32 << 10, ..Limits::default() }).unwrap();
+        assert!(bounded.beyond_whole_stream_limit("Partitions/21"));
+        let disk = bounded.survey(&|_| true).unwrap();
+        assert_eq!(disk.inventory.records, full.inventory.records);
+        assert_eq!(disk.inventory.elements, full.inventory.elements);
+        assert_eq!(disk.inventory.levels, full.inventory.levels);
+        let positions = |survey: &crate::inventory::Survey| survey.records.iter().map(|r| (r.id, r.offset)).collect::<Vec<_>>();
+        assert_eq!(positions(&disk), positions(&full));
+        assert!(matches!(bounded.detailed_inventory(), Err(Error::TooBig { .. })));
+    }
+}
+
+#[test]
 fn what_does_not_check_out_is_left_out() {
     for release in [2023, 2024] {
         let mut p = Project::new(release);

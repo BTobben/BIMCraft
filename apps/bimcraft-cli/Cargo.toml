@@ -26,6 +26,7 @@ bimcraft-plugin = { workspace = true }
 bimcraft-pyaddins = { workspace = true }
 bimcraft-rvt = { workspace = true, optional = true }
 bimcraft-dwg = { workspace = true, optional = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]

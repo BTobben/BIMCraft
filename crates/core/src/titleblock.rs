@@ -29,9 +29,9 @@ pub const MAX_FIELDS: usize = 200;
 pub const MAX_KEY: usize = 40;
 /// The most papers one title block may list.
 pub const MAX_SIZES: usize = 32;
-/// The most logos one title block may hold, and the longest side of one, mm (at a sheet's density, one is at most 1,250 px).
+/// The most logos one title block may hold, and the longest side of one, mm.
 pub const MAX_LOGOS: usize = 8;
-pub const MAX_LOGO_SIDE: f64 = 250.0;
+pub const MAX_LOGO_SIDE: f64 = 400.0;
 /// The longest a text or a field's value may be.
 pub const MAX_TEXT: usize = 1024;
 /// The smallest and largest lettering, mm on paper.
@@ -675,7 +675,7 @@ pub fn values(m: &Model, id: impl Key, scale: &str) -> BTreeMap<String, String> 
     let Some(sheet) = m.sheet(id) else { return out };
     let guid = m.guid(id);
     let mut numbers: Vec<&str> =
-        m.elements.values().filter_map(|e| if let Element::Sheet(s) = e { Some(s.number.as_str()) } else { None }).collect();
+        m.sheets().into_iter().filter(|id| !m.is_revit_legend(*id)).filter_map(|id| m.sheet(id).map(|s| s.number.as_str())).collect();
     numbers.sort_by(|a, b| natural(a, b));
     let index = numbers.iter().position(|n| *n == sheet.number).map_or(0, |i| i + 1);
     // Its views', and its own: the clouds on it and on what it shows.

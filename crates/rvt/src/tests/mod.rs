@@ -260,6 +260,31 @@ fn a_stream_over_the_limit_and_too_many_streams_are_refused() {
 // ---------- gzip ----------
 
 #[test]
+fn streaming_partition_checks_members_across_pages_without_loading_the_stored_stream() {
+    let first = noise(2 * PAGE_PAYLOAD + 17);
+    let last = b"last member without a trailer";
+    let mut payload = vec![0x40; PAGE_PAYLOAD - 1];
+    payload.extend_from_slice(&crate::fixture::stored_gzip(&first));
+    let mut crc = flate2::Crc::new();
+    crc.update(&first);
+    payload.extend_from_slice(&crc.sum().to_le_bytes());
+    payload.extend_from_slice(&(first.len() as u32).to_le_bytes());
+    payload.extend_from_slice(&[0x1f, 0x8b, 8, 0xff]);
+    payload.extend_from_slice(&crate::fixture::truncated_gzip(last));
+    let stored = paged(&payload);
+    let limits = Limits { max_stream: 1024, ..Limits::default() };
+    let r = &mut revit(&[("Partitions/21", &stored)], limits).unwrap();
+    assert!(matches!(r.read_stream("Partitions/21"), Err(Error::TooBig { .. })));
+    let mut output = Vec::new();
+    let stats = r.copy_partition("Partitions/21", &mut output, 1 << 20).unwrap();
+    assert_eq!(output, [first.as_slice(), last].concat());
+    assert_eq!((stats.bytes, stats.members, stats.trailers_ok, stats.skipped), (output.len(), 2, 1, 1));
+    let mut capped = Vec::new();
+    assert!(matches!(r.copy_partition("Partitions/21", &mut capped, first.len()), Err(Error::TooMuch { .. })));
+    assert_eq!(capped, first);
+}
+
+#[test]
 fn a_gzip_member_inflates_with_or_without_its_trailer_and_says_whether_the_trailer_matched() {
     let data = b"Revit writes gzip and leaves the trailer out, or not".repeat(20);
     let r = &mut revit(

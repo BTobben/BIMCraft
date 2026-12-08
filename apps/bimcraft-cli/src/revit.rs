@@ -19,6 +19,23 @@ pub fn info(path: &str) -> Result<Value, String> {
 }
 
 #[cfg(not(feature = "rvt"))]
+pub fn partition_info(path: &str, _: &str) -> Result<Value, String> {
+    Err(format!("{path}: {WITHOUT}"))
+}
+
+#[cfg(feature = "rvt")]
+pub fn partition_info(path: &str, stream: &str) -> Result<Value, String> {
+    use bimcraft_rvt::{Limits, MAX_PARTITION_OUTPUT, Revit};
+    let failed = |error| format!("{path}: {error}");
+    let mut revit = Revit::open(std::path::Path::new(path), Limits::default()).map_err(failed)?;
+    let stored = revit.stream_len(stream);
+    let limit = usize::try_from(MAX_PARTITION_OUTPUT).unwrap_or(usize::MAX);
+    let stats = revit.copy_partition(stream, &mut std::io::sink(), limit).map_err(failed)?;
+    Ok(serde_json::json!({"stream":stream,"stored_bytes":stored,"inflated_bytes":stats.bytes,
+        "members":stats.members,"matching_trailers":stats.trailers_ok,"skipped_headers":stats.skipped}))
+}
+
+#[cfg(not(feature = "rvt"))]
 pub fn info_with_options(path: &str, _include_detail: bool) -> Result<Value, String> {
     Err(format!("{path}: {WITHOUT}"))
 }

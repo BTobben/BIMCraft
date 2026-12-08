@@ -384,7 +384,7 @@ pub(crate) fn import(cx: &mut Import, f: &Facts, g: &Gathered) {
         match wall {
             Ok((wall, note)) => {
                 let id: Id = cx.model.insert(Element::Wall(wall));
-                cx.from.insert(id, format!("Wall {}", r.id));
+                cx.made(id, r.id, format!("Wall {}", r.id));
                 cx.walls.insert(r.id, id);
                 if note == "panels" {
                     cx.curtain.insert(r.id);

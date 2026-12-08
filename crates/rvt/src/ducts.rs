@@ -7,8 +7,8 @@
 //! its level the highest at or below its start. Where the section is turned about the line (a tray rolled on its side) the data
 //! says so elsewhere, which is not read. The system, the name of the type and the material are not read, and the notes say so.
 //!
-//! Found in the data of a Revit 2018 file; no other release's was seen, so an element whose data holds no such line and section is
-//! left out and listed.
+//! Revit 2024 cable trays use a separate section layout. An element whose data holds no verified line and section is left
+//! out and listed.
 
 use std::collections::BTreeSet;
 
@@ -35,18 +35,29 @@ pub(crate) fn wanted(f: &Facts, out: &mut BTreeSet<u32>) {
 }
 
 /// The width and the height, in feet, in an element's data.
-fn section(data: &[u8]) -> Option<(f64, f64)> {
+fn section(data: &[u8], at: usize) -> Option<(f64, f64)> {
     let ok = |v: f64| v.is_finite() && v > 1e-3 && v <= 30.0;
-    let (width, height) = (f64_at(data, 48)?, f64_at(data, 56)?);
+    let (width, height) = (f64_at(data, at)?, f64_at(data, at + 8)?);
     (ok(width) && ok(height)).then_some((width, height))
 }
 
 /// The ends of the line, in feet, and the section, in an element's data.
 type Read = ([f64; 3], [f64; 3], (f64, f64));
 
-fn read(data: &[u8]) -> Option<Read> {
+fn read(data: &[u8], bounds: [f64; 6], modern_tray: bool) -> Option<Read> {
     let line = first_line(data)?;
-    Some((line.start(), line.end(), section(data)?))
+    let (a, b) = (line.start(), line.end());
+    let (width, height) = section(data, if modern_tray { 80 } else { 48 })?;
+    if modern_tray {
+        let [dx, dy, dz] = line.direction;
+        // The new section's size and centreline must reproduce the plan and elevation envelope of a level tray.
+        let pad = [dy.abs() * width / 2.0, dx.abs() * width / 2.0, height / 2.0];
+        let near = |x: f64, y: f64| (x - y).abs() <= 0.001;
+        if dz.abs() > 1e-9 || !(0..3).all(|i| near(bounds[i], a[i].min(b[i]) - pad[i]) && near(bounds[i + 3], a[i].max(b[i]) + pad[i])) {
+            return None;
+        }
+    }
+    Some((a, b, (width, height)))
 }
 
 pub(crate) fn import(cx: &mut Import, f: &Facts, g: &Gathered) {
@@ -55,8 +66,20 @@ pub(crate) fn import(cx: &mut Import, f: &Facts, g: &Gathered) {
             let made = (|| -> Result<Run, String> {
                 let reason = "its line and section are not in the record";
                 let copies = g.data.get(&r.id).ok_or(reason)?;
-                let (a, b, (w, h)) = newest(copies, read).map(|(c, _)| c).ok_or(reason)?;
-                let (level, elevation) = level_at(cx, f, a[2])?;
+                let modern_tray = category == OST_CABLE_TRAYS && f.release == 2024;
+                let (a, b, (w, h)) = newest(copies, |data| {
+                    if modern_tray && let Some(section) = read(data, r.bbox, true) {
+                        return Some(section);
+                    }
+                    read(data, r.bbox, false)
+                })
+                .map(|(c, _)| c)
+                .ok_or(reason)?;
+                let source_level = modern_tray.then(|| crate::floors::level_of(r, &f.elevations, a[2])).flatten();
+                let (level, elevation) = match source_level.and_then(|id| Some((*cx.levels.get(&id)?, *f.elevations.get(&id)?))) {
+                    Some(level) => level,
+                    None => level_at(cx, f, a[2])?,
+                };
                 let (width, depth) = (micron(mm(w)), micron(mm(h)));
                 // A duct of one number twice is round.
                 let round = category == OST_DUCTS && (w - h).abs() < 1e-9;
@@ -94,7 +117,7 @@ pub(crate) fn import(cx: &mut Import, f: &Facts, g: &Gathered) {
                     let element = Element::of_run(run_category, run);
                     if let Some(element) = element {
                         let id = cx.model.insert(element);
-                        cx.from.insert(id, format!("{label} {}", r.id));
+                        cx.made(id, r.id, format!("{label} {}", r.id));
                         cx.note(label, r.id, "its system, type name and material are not read, and it is not turned about its line");
                     }
                 }

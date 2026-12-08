@@ -77,7 +77,7 @@ pub(crate) fn import(cx: &mut Import, f: &Facts) {
         };
         let Some(beam) = Element::of_run("beam", run) else { continue };
         let id = cx.model.insert(beam);
-        cx.from.insert(id, format!("Structural framing member {}", r.id));
+        cx.made(id, r.id, format!("Structural framing member {}", r.id));
         cx.note(
             label,
             r.id,
@@ -112,7 +112,7 @@ pub(crate) fn import(cx: &mut Import, f: &Facts) {
             params: Default::default(),
         };
         let id = cx.model.insert(Element::Footing(footing));
-        cx.from.insert(id, format!("Structural foundation {}", r.id));
+        cx.made(id, r.id, format!("Structural foundation {}", r.id));
         cx.note(label, r.id, "comes in as an isolated footing of its box: its shape and type are not read");
     }
 }

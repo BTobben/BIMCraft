@@ -116,6 +116,7 @@ pub(crate) struct Tags {
     pub roof: Option<u16>,
     /// `ElementGroup`: a model group, which is no body (its members are elements of their own).
     pub group: Option<u16>,
+    pub curve: Option<u16>,
     /// `Toposolid` and `SiteSurface`: terrain, a surface whose box is no stand-in for it.
     pub terrain: [Option<u16>; 2],
     /// `CurtainGridLine`: a curtain wall's grid line, which is no body (its mullions and panels are elements of their own).
@@ -142,6 +143,7 @@ impl Tags {
             profile_roof: schema.tag("ProfileRoof"),
             roof: schema.tag("Roof"),
             group: schema.tag("ElementGroup"),
+            curve: schema.tag("CurveElem"),
             terrain: [schema.tag("Toposolid"), schema.tag("SiteSurface")],
             grid_line: schema.tag("CurtainGridLine"),
         })
@@ -181,6 +183,8 @@ pub struct Record {
     pub id: u32,
     pub category: i64,
     pub class_tag: u16,
+    /// A curve record's owning view, verified against its references.
+    pub owner_view: Option<u32>,
     /// No container and the placed kind: a standalone instance in the model.
     pub placed: bool,
     /// The model box in feet: min x, y, z then max x, y, z.
@@ -245,51 +249,100 @@ pub(crate) struct Span {
     pub id: u64,
 }
 
+/// A bounded view of a partition. Scans own only the anchors in its core, with the original partition offsets intact.
+pub(crate) struct Scan<'a> {
+    pub bytes: &'a [u8],
+    pub origin: usize,
+    pub core: std::ops::Range<usize>,
+    pub spans: &'a [Span],
+}
+
+impl Scan<'_> {
+    pub(crate) fn hits<'a>(&'a self, pattern: &'a [u8]) -> impl Iterator<Item = usize> + 'a {
+        let start = self.core.start;
+        let end = (self.core.end + pattern.len().saturating_sub(1)).min(self.bytes.len());
+        memchr::memmem::find_iter(&self.bytes[start..end], pattern).map(move |hit| start + hit)
+    }
+
+    pub(crate) fn owner(&self, at: usize) -> Option<&Span> {
+        enclosing(self.spans, self.origin + at)
+    }
+}
+
 /// The leading chain of records of a 2024 and later partition: header (`u64` id, `u32` size, `u16` constant, `u16`
 /// count), body, and a 16-byte trailer that repeats the size. The constant is the marker's last tag less 12.
 pub(crate) fn chain(buf: &[u8], marker: &[u8; 8]) -> Vec<Span> {
-    let constant = u16::from_le_bytes([marker[6], marker[7]]).wrapping_sub(12);
-    let mut out = Vec::new();
-    let mut at = 0usize;
-    while let Some(id) = u64_at(buf, at) {
-        let Some(size) = u32_at(buf, at + 8).map(|v| v as usize) else { break };
-        if size < CHAIN_HEADER || u16_at(buf, at + 0x0c) != Some(constant) {
-            break;
-        }
-        let Some(end) = at.checked_add(size) else { break };
-        let flags = end.checked_add(8).and_then(|t| u32_at(buf, t));
-        let echo = end.checked_add(12).and_then(|t| u32_at(buf, t));
-        if !matches!(flags, Some(0 | 0x0100_0000)) || echo.map(|v| v as usize) != Some(size) {
-            break;
-        }
-        out.push(Span { start: at, end, id });
-        at = end + CHAIN_TRAILER;
-    }
-    out
+    memory_chain(buf, marker, true)
 }
 
 /// The leading chain of records of a partition up to 2023: header (`u32` id, `u32` size, `u16` constant, `u16` count),
 /// body, and a 12-byte trailer whose last four bytes repeat the size. The constant is the marker's last tag less 9 (or 12).
 pub(crate) fn chain_32(buf: &[u8], marker: &[u8; 8]) -> Vec<Span> {
+    memory_chain(buf, marker, false)
+}
+
+fn memory_chain(buf: &[u8], marker: &[u8; 8], wide: bool) -> Vec<Span> {
+    chain_index(marker, wide, usize::MAX, |at, out| {
+        let Some(src) = buf.get(at..at.saturating_add(out.len())) else { return Ok(false) };
+        out.copy_from_slice(src);
+        Ok(true)
+    })
+    .unwrap_or_default()
+}
+
+pub(crate) fn disk_chain(file: &mut std::fs::File, len: usize, marker: &[u8; 8], wide: bool) -> std::io::Result<Vec<Span>> {
+    use std::io::{BufReader, Read, Seek, SeekFrom};
+
+    let mut reader = BufReader::with_capacity(64 << 10, file);
+    reader.seek(SeekFrom::Start(0))?;
+    let mut cursor = 0;
+    chain_index(marker, wide, 2_000_000, |at, out| {
+        if at.saturating_add(out.len()) > len {
+            return Ok(false);
+        }
+        reader.seek_relative(at as i64 - cursor as i64)?;
+        reader.read_exact(out)?;
+        cursor = at + out.len();
+        Ok(true)
+    })
+}
+
+fn chain_index(
+    marker: &[u8; 8],
+    wide: bool,
+    max_frames: usize,
+    mut read: impl FnMut(usize, &mut [u8]) -> std::io::Result<bool>,
+) -> std::io::Result<Vec<Span>> {
     let parents = u16::from_le_bytes([marker[6], marker[7]]);
     let (c9, c12) = (parents.wrapping_sub(9), parents.wrapping_sub(12));
+    let (header, trailer, id_size) = if wide { (CHAIN_HEADER, CHAIN_TRAILER, 8) } else { (CHAIN_HEADER_32, CHAIN_TRAILER_32, 4) };
     let mut out = Vec::new();
     let mut at = 0usize;
-    while let Some(id) = u32_at(buf, at).filter(|&id| id != 0 && id < u32::MAX) {
-        let Some(size) = u32_at(buf, at + 4).map(|v| v as usize) else { break };
-        let Some(rc) = u16_at(buf, at + 8) else { break };
-        if size < CHAIN_HEADER_32 || (rc != c9 && rc != c12) {
+    let mut bytes = [0; 16];
+    while read(at, &mut bytes[..header])? {
+        let id = if wide { u64_at(&bytes, 0) } else { u32_at(&bytes, 0).filter(|&id| id != 0 && id < u32::MAX).map(u64::from) };
+        let Some(id) = id else { break };
+        let Some(size) = u32_at(&bytes, id_size).map(|v| v as usize) else { break };
+        let rc = u16_at(&bytes, id_size + 4);
+        if size < header || (rc != Some(c12) && (wide || rc != Some(c9))) {
             break;
         }
         let Some(end) = at.checked_add(size) else { break };
-        let echo = end.checked_add(8).and_then(|t| u32_at(buf, t));
+        if !read(end, &mut bytes[..trailer])? || (wide && !matches!(u32_at(&bytes, 8), Some(0 | 0x0100_0000))) {
+            break;
+        }
+        let echo = u32_at(&bytes, trailer - 4);
         if echo.map(|v| v as usize) != Some(size) {
             break;
         }
-        out.push(Span { start: at, end, id: u64::from(id) });
-        at = end + CHAIN_TRAILER_32;
+        if out.len() == max_frames {
+            return Err(std::io::Error::other(format!("the partition has more than {max_frames} record frames")));
+        }
+        out.push(Span { start: at, end, id });
+        let Some(next) = end.checked_add(trailer) else { break };
+        at = next;
     }
-    out
+    Ok(out)
 }
 
 /// How many records a partition's chain has (for tests).
@@ -355,10 +408,10 @@ fn lists(buf: &[u8], at: usize, wide: bool) -> (Vec<u64>, Vec<u64>) {
 }
 
 /// The records of a 2024 and later partition, each handed to `keep`.
-pub(crate) fn records_64(buf: &[u8], tags: &Tags, ids: &[u32], partition: u32, keep: &mut dyn FnMut(Record)) {
+pub(crate) fn records_64(scan: &Scan<'_>, tags: &Tags, ids: &[u32], partition: u32, keep: &mut dyn FnMut(Record)) {
+    let buf = scan.bytes;
     let marker = tags.marker();
-    let spans = chain(buf, &marker);
-    for hit in memchr::memmem::find_iter(buf, &marker) {
+    for hit in scan.hits(&marker) {
         let Some(f) = hit.checked_sub(MARKER_AT) else { continue };
         if f + FRAME_LEN > buf.len() || u16_at(buf, f + 0x10) != Some(0) {
             continue;
@@ -372,7 +425,7 @@ pub(crate) fn records_64(buf: &[u8], tags: &Tags, ids: &[u32], partition: u32, k
         let inside = no_id(raw);
         let id = if inside {
             // The second prologue: a placed instance inside another record, which gives it its id.
-            let host = placed.then(|| enclosing(&spans, f)).flatten().and_then(|s| u32::try_from(s.id).ok());
+            let host = placed.then(|| scan.owner(f)).flatten().and_then(|s| u32::try_from(s.id).ok());
             match host {
                 Some(id) => id,
                 None => continue,
@@ -382,26 +435,25 @@ pub(crate) fn records_64(buf: &[u8], tags: &Tags, ids: &[u32], partition: u32, k
         };
         let Some(bbox) = finite_box(buf, f + BBOX_AT).filter(|_| declared(ids, id)) else { continue };
         let (refs, refs2) = lists(buf, f + LIST_AT, true);
-        keep(Record {
-            partition,
-            offset: f,
-            id,
-            category,
-            class_tag: u16_at(buf, f + CLASS_AT).unwrap_or(0),
-            placed,
-            bbox,
-            refs,
-            refs2,
-            inside,
-        });
+        let class_tag = u16_at(buf, f + CLASS_AT).unwrap_or(0);
+        // A 64-bit detail curve repeats its owner in the frame and as its first reference.
+        let owner_view = if category == crate::source::OST_LINES && Some(class_tag) == tags.curve && inside {
+            u64_at(buf, f + 0x22)
+                .filter(|v| refs.first() == Some(v) && *v != u64::from(id))
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&v| declared(ids, v))
+        } else {
+            None
+        };
+        keep(Record { partition, offset: scan.origin + f, id, category, class_tag, owner_view, placed, bbox, refs, refs2, inside });
     }
 }
 
 /// The records of a partition up to 2023.
-pub(crate) fn records_32(buf: &[u8], tags: &Tags, ids: &[u32], partition: u32, keep: &mut dyn FnMut(Record)) {
+pub(crate) fn records_32(scan: &Scan<'_>, tags: &Tags, ids: &[u32], partition: u32, keep: &mut dyn FnMut(Record)) {
+    let buf = scan.bytes;
     let marker = tags.marker();
-    let spans = chain_32(buf, &marker);
-    for hit in memchr::memmem::find_iter(buf, &marker) {
+    for hit in scan.hits(&marker) {
         let Some(category_at) = hit.checked_sub(CATEGORY_BEFORE_MARKER) else { continue };
         let Some(category) = u64_at(buf, category_at).map(|v| v as i64).filter(|&c| in_band(c)) else {
             continue;
@@ -413,7 +465,7 @@ pub(crate) fn records_32(buf: &[u8], tags: &Tags, ids: &[u32], partition: u32, k
         let (id, id_at, inside) = if let Some((id, id_at)) = id_before(buf, category_at, tags.header, ids) {
             (id, id_at, false)
         } else if let Some(id_at) = category_at.checked_sub(14) {
-            let Some(span) = enclosing(&spans, id_at) else { continue };
+            let Some(span) = scan.owner(id_at) else { continue };
             if u16_at(buf, category_at - 2) != Some(0) {
                 continue;
             }
@@ -427,12 +479,14 @@ pub(crate) fn records_32(buf: &[u8], tags: &Tags, ids: &[u32], partition: u32, k
             Some((first, end)) => (first, list_at(buf, end, false).map(|(second, _)| second).unwrap_or_default()),
             None => (Vec::new(), Vec::new()),
         };
+        let owner_view = u32_at(buf, hit - 30).filter(|&v| declared(ids, v) && refs.contains(&u64::from(v)));
         keep(Record {
             partition,
-            offset: id_at,
+            offset: scan.origin + id_at,
             id,
             category,
             class_tag: u16_at(buf, hit - CLASS_BEFORE_MARKER).unwrap_or(0),
+            owner_view,
             placed,
             bbox,
             refs,
@@ -445,11 +499,11 @@ pub(crate) fn records_32(buf: &[u8], tags: &Tags, ids: &[u32], partition: u32, k
 /// The box-less records of a 2024 and later partition: the last six bytes of the marker at `+0x50`, the prologue constant at
 /// `+0x0c`, and a slot list at `+0x56` that holds the record's own id. A frame with no id of its own (the second prologue) sits
 /// inside another record, takes its id, carries no prologue constant, and its slot list must name that id.
-pub(crate) fn types_64(buf: &[u8], tags: &Tags, ids: &[u32], partition: u32, keep: &mut dyn FnMut(TypeRecord)) {
+pub(crate) fn types_64(scan: &Scan<'_>, tags: &Tags, ids: &[u32], partition: u32, keep: &mut dyn FnMut(TypeRecord)) {
+    let buf = scan.bytes;
     let marker = tags.marker();
-    let spans = chain(buf, &marker);
     let constant = u32::from(tags.parents.wrapping_sub(12));
-    for hit in memchr::memmem::find_iter(buf, &marker[2..]) {
+    for hit in scan.hits(&marker[2..]) {
         let Some(f) = hit.checked_sub(MARKER_AT) else { continue };
         if u16_at(buf, f + 0x10) != Some(0) {
             continue;
@@ -458,7 +512,7 @@ pub(crate) fn types_64(buf: &[u8], tags: &Tags, ids: &[u32], partition: u32, kee
         let kind = u64_at(buf, f + KIND_AT).map_or(0, |v| v as u32);
         let raw = u64_at(buf, f).unwrap_or(0);
         let id = if no_id(raw) {
-            enclosing(&spans, f).and_then(|s| u32::try_from(s.id).ok())
+            scan.owner(f).and_then(|s| u32::try_from(s.id).ok())
         } else if u32_at(buf, f + PROLOGUE_AT) == Some(constant) {
             Some(raw as u32)
         } else {
@@ -477,16 +531,16 @@ pub(crate) fn types_64(buf: &[u8], tags: &Tags, ids: &[u32], partition: u32, kee
 }
 
 /// The box-less records of a partition up to 2023: laid out back from the marker, as a level's.
-pub(crate) fn types_32(buf: &[u8], tags: &Tags, ids: &[u32], partition: u32, keep: &mut dyn FnMut(TypeRecord)) {
+pub(crate) fn types_32(scan: &Scan<'_>, tags: &Tags, ids: &[u32], partition: u32, keep: &mut dyn FnMut(TypeRecord)) {
+    let buf = scan.bytes;
     let marker = tags.marker();
-    let spans = chain_32(buf, &marker);
-    for hit in memchr::memmem::find_iter(buf, &marker[2..]) {
+    for hit in scan.hits(&marker[2..]) {
         let Some(category_at) = hit.checked_sub(CATEGORY_BEFORE_MARKER) else { continue };
         let Some(category) = u64_at(buf, category_at).map(|v| v as i64).filter(|&c| in_band(c)) else { continue };
         let id = if let Some((id, _)) = id_before(buf, category_at, tags.header, ids) {
             id
         } else if let Some(id_at) = category_at.checked_sub(14) {
-            let Some(span) = enclosing(&spans, id_at) else { continue };
+            let Some(span) = scan.owner(id_at) else { continue };
             if u16_at(buf, category_at - 2) != Some(0) {
                 continue;
             }

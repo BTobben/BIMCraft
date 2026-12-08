@@ -97,6 +97,18 @@ pub struct Sort {
 /// The most fields, filters or sort fields a schedule has.
 pub const MAX_FIELDS: usize = 64;
 
+/// A placed schedule's column widths and row heights in millimetres on paper.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Paper {
+    pub columns: Vec<f64>,
+    pub title: f64,
+    pub header: f64,
+    pub row: f64,
+    /// The original schedule height. Growing rows keep its top edge fixed.
+    pub anchor_height: f64,
+}
+
 /// A column of a table: its heading, and what its cells hold.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Column {
@@ -897,6 +909,20 @@ pub fn check(m: &Model, sc: &Schedule) -> Result<(), String> {
         format!("`{n}` isn't a field of {cat}s; there are: {}", names.join(", "))
     };
     let fields = chosen(sc, &cat);
+    if let Some(paper) = &sc.paper {
+        let length = |n: f64| (0.0..=crate::model::MAX_PAPER).contains(&n);
+        if paper.columns.len() > MAX_FIELDS
+            || paper.columns.iter().any(|&v| v < 1.0 || !length(v))
+            || !length(paper.columns.iter().sum())
+            || !length(paper.title)
+            || !length(paper.header)
+            || !length(paper.anchor_height)
+            || paper.row < 1.0
+            || !length(paper.row)
+        {
+            return Err("invalid schedule paper dimensions".into());
+        }
+    }
     let mut names = BTreeSet::new();
     for f in &fields {
         if !names.insert(f.name.as_str()) {
@@ -1277,7 +1303,12 @@ fn sources<'a>(m: &'a Model, sc: &Schedule, cat: &str) -> Vec<(Id, &'a Element, 
     }
     if cat != "massfloor" {
         let rooms = Rooms::new(m);
-        return m.elements.iter().filter(|(_, e)| e.category() == cat).map(|(id, e)| (*id, e, element_json_with(m, *id, &rooms))).collect();
+        return m
+            .elements
+            .iter()
+            .filter(|(id, e)| e.category() == cat && (cat != "sheet" || !m.is_revit_legend(**id)))
+            .map(|(id, e)| (*id, e, element_json_with(m, *id, &rooms)))
+            .collect();
     }
     let mut out = Vec::new();
     for (&id, e) in &m.elements {

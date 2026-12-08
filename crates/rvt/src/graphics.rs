@@ -106,6 +106,7 @@ pub(crate) struct Layouts<'s> {
     fields: HashMap<u16, Vec<&'s Field>>,
     /// The class of a tree's root.
     pub element: u16,
+    pub legacy_graphics: bool,
 }
 
 impl<'s> Layouts<'s> {
@@ -124,7 +125,7 @@ impl<'s> Layouts<'s> {
             let flat: Vec<&Field> = chain.iter().rev().flat_map(|c| c.fields.iter()).collect();
             fields.insert(class.tag, flat);
         }
-        Some(Layouts { schema, fields, element })
+        Some(Layouts { schema, fields, element, legacy_graphics: false })
     }
 
     /// The name of a class.
@@ -435,4 +436,20 @@ pub(crate) fn roots(bytes: &[u8], layouts: &Layouts, ids: &BTreeSet<u32>) -> Vec
         }
     }
     out
+}
+
+/// Revit 2013 stores the root's ElementId as a 32-bit value twelve bytes before the
+/// class tag, and again as the first field of its GInfo. The size word before the tag
+/// bounds the candidate record.
+pub(crate) fn roots_2013(bytes: &[u8], layouts: &Layouts, ids: &BTreeSet<u32>) -> Vec<(u32, usize)> {
+    let tag = layouts.element.to_le_bytes();
+    memchr::memmem::find_iter(bytes, &tag)
+        .filter_map(|p| {
+            let at = p + 2;
+            let id = crate::records::u32_at(bytes, at)?;
+            let before = crate::records::u32_at(bytes, p.checked_sub(12)?)?;
+            let size = crate::records::u32_at(bytes, p.checked_sub(4)?)? as usize;
+            (before == id && ids.contains(&id) && size >= 24 && size <= bytes.len() - p).then_some((id, at))
+        })
+        .collect()
 }

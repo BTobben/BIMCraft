@@ -43,6 +43,7 @@ fn the_slot_before_the_records_own_id_is_a_host_only_when_there_is_one() {
         id: 100,
         category: WALLS,
         class_tag: 0,
+        owner_view: None,
         placed: true,
         bbox: [0.0; 6],
         refs: refs.to_vec(),

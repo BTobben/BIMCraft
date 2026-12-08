@@ -20,4 +20,6 @@ bimcraft-core = { workspace = true }
 cfb = { workspace = true }
 flate2 = { workspace = true }
 memchr = { workspace = true }
+ring = { workspace = true }
 serde_json = { workspace = true }
+tempfile = { workspace = true }

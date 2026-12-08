@@ -259,6 +259,7 @@ pub mod render;
 #[cfg(test)]
 mod renovation_tests;
 pub mod reservoir;
+pub mod revit_source;
 #[cfg(test)]
 mod roof_slopes_tests;
 #[cfg(test)]

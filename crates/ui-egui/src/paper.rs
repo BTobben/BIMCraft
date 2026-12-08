@@ -20,11 +20,30 @@ use crate::{BimApp, SCHEDULES, Sheet, Status, Tool};
 /// dragged (from which paper point).
 #[derive(Default)]
 pub struct Papers {
-    drawn: Option<(Arc<Model>, Id, Arc<Drawing>)>,
+    pub(super) drawn: Option<(Arc<Model>, Id, Arc<Drawing>)>,
     pictures: Vec<TextureHandle>,
     drag: Option<P2>,
     /// The rebar detail on screen between frames: drawn once a change, as a sheet is.
     pub(crate) detail: Option<(Arc<Model>, Id, Arc<Drawing>)>,
+}
+
+/// Open the editable legend behind a viewport in an imported Revit sheet reference.
+fn reference_legend(model: &Model, sheet: Id, at: P2) -> Option<Id> {
+    let source = model.revit_source.as_ref()?;
+    let page = source.legend_sheets.values().find(|v| model.same(v.sheet, sheet))?;
+    let layout = page.layout.as_ref()?;
+    let viewports = layout["reference"]["viewports"].as_array()?;
+    let at = at + P2(page.origin_mm[0], page.origin_mm[1]);
+    viewports.iter().rev().find_map(|viewport| {
+        let [lo, hi]: [[f64; 3]; 2] = serde_json::from_value(viewport["bounds"].clone()).ok()?;
+        if !(lo[0] <= at.0 && at.0 <= hi[0] && lo[1] <= at.1 && at.1 <= hi[1]) {
+            return None;
+        }
+        let view = u32::try_from(viewport["view"]["id"].as_u64()?).ok()?;
+        let legend = source.legend_sheets.get(&view)?;
+        let target = model.elements.id(legend.sheet)?;
+        (target != sheet && model.sheet(target).is_some()).then_some(target)
+    })
 }
 
 impl BimApp {
@@ -42,9 +61,10 @@ impl BimApp {
         // Where the pointer is on the paper, for the others in a Co-Work session.
         self.cowork_seen.pointer = local.map(|q| (id, view.mm(q)));
         let writing = self.writing();
+        let linked = self.linked_model();
         let papers = &mut self.paper;
         if !matches!(&papers.drawn, Some((m, s, _)) if Arc::ptr_eq(m, &model) && *s == id) {
-            let d = sheet::draw(&model, id).unwrap_or_else(|| Drawing::new(view));
+            let d = sheet::draw(&linked, id).unwrap_or_else(|| Drawing::new(view));
             papers.pictures = d
                 .prims
                 .iter()
@@ -91,7 +111,8 @@ impl BimApp {
         p.rect_filled(rect, 0.0, pal().desk);
         let sheet_rect = Rect::from_two_pos(at.origin, rect.min + vec2(view.px(P2(size.0, 0.0)).0, view.px(P2(size.0, 0.0)).1));
         p.rect(sheet_rect, 0.0, Color32::WHITE, Stroke::new(1.0, pal().border), StrokeKind::Outside);
-        paint(&p, at, &d, &self.selection, hovered, self.thin, &pictures);
+        let selected = bimcraft_core::groups::with_members(&model, &self.selection);
+        paint(&p, at, &d, &selected, hovered, self.thin, &pictures);
         crate::cowork::paint_plan(&p, &self.cowork, &self.cowork_seen, &model, ("sheet", id), rect, &view, (&d, at));
         // While a note is written here, the pointer is its editor's.
         if self.writing_in(id) {
@@ -103,7 +124,7 @@ impl BimApp {
         // Where a dragged view would go: its frame, moved.
         if let Some(by) = by {
             for vp in &self.selection {
-                if let Some((frame, (x, y))) = sheet::frame(&model, *vp) {
+                if let Some((frame, (x, y))) = sheet::frame(&linked, *vp) {
                     let shift = vec2(by.0 as f32, -by.1 as f32) * (view.scale as f32);
                     let r = Rect::from_min_size(at.pos((x, y)) + shift, vec2(frame.width as f32, frame.height as f32) * at.k);
                     p.rect_stroke(r, 0.0, Stroke::new(1.0, pal().accent), StrokeKind::Middle);
@@ -125,6 +146,7 @@ impl BimApp {
                 Some(Element::DetailView(_)) if model.plan_level(v.view).is_some() => model.elements.id(v.view).map(Sheet::Plan),
                 Some(Element::DetailView(_)) => model.elements.id(v.view).map(Sheet::Section),
                 Some(Element::View3D(_)) => Some(Sheet::View3D),
+                Some(Element::Sheet(_)) if model.is_revit_legend(v.view) => model.elements.id(v.view).map(Sheet::Paper),
                 Some(Element::PanelSchedule(_) | Element::RebarDetail(_)) => model.elements.id(v.view).map(Sheet::Table),
                 Some(Element::Schedule(sc)) => match bimcraft_core::schedule::builtin(Some(&sc.name), None) {
                     Some((cat, _)) => SCHEDULES.iter().find(|(c, _)| *c == cat).map(|(c, _)| Sheet::Schedule(c)),
@@ -153,6 +175,13 @@ impl BimApp {
             }
             return;
         }
+        if response.double_clicked()
+            && modify
+            && let Some(target) = local.and_then(|p| reference_legend(&model, id, view.mm(p)))
+        {
+            self.open_sheet(Sheet::Paper(target));
+            return;
+        }
         if let Tool::ExportRegion(first) = self.tool {
             if let Some(cursor) = ui.input(|i| i.pointer.latest_pos()).filter(|c| rect.contains(*c)) {
                 let screen = |a: P2| rect.min + vec2(view.px(a).0, view.px(a).1);
@@ -165,10 +194,17 @@ impl BimApp {
         }
         if let Some(q) = self.clicked_at(&response) {
             match pick(q) {
-                found if modify => self.pick_up(found.into_iter().collect(), click_modifiers(ui)),
+                found if modify => {
+                    let found: Vec<_> = found.into_iter().collect();
+                    self.pick_up(self.group_picks(&model, &found, false), click_modifiers(ui));
+                }
                 _ if self.tool == Tool::Paste => {
                     let p = view.mm((q.x - rect.min.x, q.y - rect.min.y));
                     self.paste_at(id, P2((p.0 * 2.0).round() / 2.0, (p.1 * 2.0).round() / 2.0));
+                }
+                _ if self.tool == Tool::DetailGroup && sheet_rect.contains(q) => {
+                    let p = view.mm((q.x - rect.min.x, q.y - rect.min.y));
+                    self.place_group(id, p);
                 }
                 // Notes in paper mm, to the half millimetre.
                 _ if self.tool == Tool::Text => {
