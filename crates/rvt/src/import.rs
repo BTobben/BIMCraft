@@ -502,13 +502,16 @@ fn finish(mut cx: Import, schema: String, facts: &Facts) -> Result<(Imported, Ha
     if !checked {
         m.check()?;
     }
-    // Each imported shape is held to its element as the model now has it, a wall's doors and windows those that came in.
-    let shaped: Vec<Id> = m.elements.iter().filter(|(_, e)| e.imported().is_some()).map(|(id, _)| *id).collect();
-    for id in shaped {
-        let key = bimcraft_core::imported::key(m, id);
-        if let Some(key) = key
-            && let Some(Some(s)) = m.elements.get_mut(id).and_then(|e| e.imported_mut())
-        {
+    // Calculate all keys against the same model so its reference lookup can be reused.
+    // Assigning a key changes the element's version, but the key itself never contributes to the hash.
+    let shaped: Vec<(Id, u64)> = m
+        .elements
+        .iter()
+        .filter(|(_, element)| element.imported().is_some())
+        .filter_map(|(id, _)| bimcraft_core::imported::key(m, *id).map(|key| (*id, key)))
+        .collect();
+    for (id, key) in shaped {
+        if let Some(Some(s)) = m.elements.get_mut(id).and_then(|e| e.imported_mut()) {
             s.key = key;
         }
     }
