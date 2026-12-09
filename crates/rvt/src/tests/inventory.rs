@@ -64,11 +64,12 @@ fn records_that_run_across_gzip_members_are_found_whole() {
 }
 
 #[test]
-fn a_disk_inventory_owns_each_frame_once_even_across_a_read_window() {
+fn disk_backed_partitions_keep_record_offsets_and_import_results() {
     for release in [2023, 2024] {
         let wide = release >= 2024;
-        let mut p = project(release);
-        p.members = 5;
+        let mut p = super::walls::base(release);
+        super::walls::straight(&mut p, 100, false);
+        super::walls::straight(&mut p, 101, false);
         let mut partition = p.partition_bytes();
         let marker = [12, 0, 0xff, 0xff, 0xff, 0xff, 13, 0];
         let second_marker = memchr::memmem::find_iter(&partition, &marker).nth(1).unwrap();
@@ -81,18 +82,41 @@ fn a_disk_inventory_owns_each_frame_once_even_across_a_read_window() {
         let mut padding = noise(100_000);
         padding.resize(pad, 0x24);
         partition.splice(size..size, padding);
+        // A single large gzip member also has to spill while its deflate data is being checked.
+        partition.resize(17 << 20, 0x24);
         let file = p.file_from(&partition);
         let mut unbounded = Revit::from_bytes(file.clone(), Limits::default()).unwrap();
         let full = unbounded.survey(&|_| true).unwrap();
-        let mut bounded = Revit::from_bytes(file, Limits { max_stream: 32 << 10, ..Limits::default() }).unwrap();
-        assert!(bounded.beyond_whole_stream_limit("Partitions/21"));
-        let disk = bounded.survey(&|_| true).unwrap();
-        assert_eq!(disk.inventory.records, full.inventory.records);
-        assert_eq!(disk.inventory.elements, full.inventory.elements);
-        assert_eq!(disk.inventory.levels, full.inventory.levels);
-        let positions = |survey: &crate::inventory::Survey| survey.records.iter().map(|r| (r.id, r.offset)).collect::<Vec<_>>();
-        assert_eq!(positions(&disk), positions(&full));
-        assert!(matches!(bounded.detailed_inventory(), Err(Error::TooBig { .. })));
+        let detail = unbounded.detailed_inventory().unwrap();
+        let (imported, origins) = crate::import::build(&mut unbounded, "Synthetic", None).unwrap();
+        for limits in [Limits { max_stream: 32 << 10, ..Limits::default() }, Limits { max_inflated: 256 << 10, ..Limits::default() }] {
+            let mut bounded = Revit::from_bytes(file.clone(), limits).unwrap();
+            let raw = bounded.inflate_all("Partitions/21");
+            if limits.max_stream == Limits::default().max_stream {
+                assert!(matches!(raw, Err(Error::TooMuch { .. })));
+            } else {
+                assert!(matches!(raw, Err(Error::TooBig { .. })));
+            }
+            let disk = bounded.survey(&|_| true).unwrap();
+            let positions = |survey: &crate::inventory::Survey| survey.records.iter().map(|r| (r.id, r.offset)).collect::<Vec<_>>();
+            assert_eq!(positions(&disk), positions(&full));
+            assert_eq!(bounded.detailed_inventory().unwrap(), detail);
+            let (on_disk, disk_origins) = crate::import::build(&mut bounded, "Synthetic", None).unwrap();
+            assert_eq!(on_disk.model.elements.len(), imported.model.elements.len());
+            assert_eq!(disk_origins, origins);
+            assert_eq!(on_disk.skipped, imported.skipped);
+            let wall = on_disk
+                .model
+                .elements
+                .values()
+                .find_map(|e| match e {
+                    bimcraft_core::model::Element::Wall(wall) => Some(wall),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!((wall.end.0, wall.end.1, wall.height), (6096.0, 0.0, 3048.0));
+            assert_eq!(on_disk.model.types.wall[&wall.type_name].thickness, 228.6);
+        }
     }
 }
 

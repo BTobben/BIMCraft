@@ -249,94 +249,56 @@ pub(crate) struct Span {
     pub id: u64,
 }
 
-/// A bounded view of a partition. Scans own only the anchors in its core, with the original partition offsets intact.
+/// A partition with its leading record spans indexed by their original offsets.
 pub(crate) struct Scan<'a> {
     pub bytes: &'a [u8],
-    pub origin: usize,
-    pub core: std::ops::Range<usize>,
     pub spans: &'a [Span],
 }
 
 impl Scan<'_> {
     pub(crate) fn hits<'a>(&'a self, pattern: &'a [u8]) -> impl Iterator<Item = usize> + 'a {
-        let start = self.core.start;
-        let end = (self.core.end + pattern.len().saturating_sub(1)).min(self.bytes.len());
-        memchr::memmem::find_iter(&self.bytes[start..end], pattern).map(move |hit| start + hit)
+        memchr::memmem::find_iter(self.bytes, pattern)
     }
 
     pub(crate) fn owner(&self, at: usize) -> Option<&Span> {
-        enclosing(self.spans, self.origin + at)
+        enclosing(self.spans, at)
     }
 }
 
 /// The leading chain of records of a 2024 and later partition: header (`u64` id, `u32` size, `u16` constant, `u16`
 /// count), body, and a 16-byte trailer that repeats the size. The constant is the marker's last tag less 12.
+#[cfg(test)]
 pub(crate) fn chain(buf: &[u8], marker: &[u8; 8]) -> Vec<Span> {
-    memory_chain(buf, marker, true)
+    partition_chain(buf, marker, true).unwrap()
 }
 
-/// The leading chain of records of a partition up to 2023: header (`u32` id, `u32` size, `u16` constant, `u16` count),
-/// body, and a 12-byte trailer whose last four bytes repeat the size. The constant is the marker's last tag less 9 (or 12).
-pub(crate) fn chain_32(buf: &[u8], marker: &[u8; 8]) -> Vec<Span> {
-    memory_chain(buf, marker, false)
-}
-
-fn memory_chain(buf: &[u8], marker: &[u8; 8], wide: bool) -> Vec<Span> {
-    chain_index(marker, wide, usize::MAX, |at, out| {
-        let Some(src) = buf.get(at..at.saturating_add(out.len())) else { return Ok(false) };
-        out.copy_from_slice(src);
-        Ok(true)
-    })
-    .unwrap_or_default()
-}
-
-pub(crate) fn disk_chain(file: &mut std::fs::File, len: usize, marker: &[u8; 8], wide: bool) -> std::io::Result<Vec<Span>> {
-    use std::io::{BufReader, Read, Seek, SeekFrom};
-
-    let mut reader = BufReader::with_capacity(64 << 10, file);
-    reader.seek(SeekFrom::Start(0))?;
-    let mut cursor = 0;
-    chain_index(marker, wide, 2_000_000, |at, out| {
-        if at.saturating_add(out.len()) > len {
-            return Ok(false);
-        }
-        reader.seek_relative(at as i64 - cursor as i64)?;
-        reader.read_exact(out)?;
-        cursor = at + out.len();
-        Ok(true)
-    })
-}
-
-fn chain_index(
-    marker: &[u8; 8],
-    wide: bool,
-    max_frames: usize,
-    mut read: impl FnMut(usize, &mut [u8]) -> std::io::Result<bool>,
-) -> std::io::Result<Vec<Span>> {
+/// Up to 2023 the chain uses 32-bit ids and 12-byte trailers.
+pub(crate) fn partition_chain(buf: &[u8], marker: &[u8; 8], wide: bool) -> std::io::Result<Vec<Span>> {
+    const MAX_FRAMES: usize = 2_000_000;
     let parents = u16::from_le_bytes([marker[6], marker[7]]);
     let (c9, c12) = (parents.wrapping_sub(9), parents.wrapping_sub(12));
     let (header, trailer, id_size) = if wide { (CHAIN_HEADER, CHAIN_TRAILER, 8) } else { (CHAIN_HEADER_32, CHAIN_TRAILER_32, 4) };
     let mut out = Vec::new();
     let mut at = 0usize;
-    let mut bytes = [0; 16];
-    while read(at, &mut bytes[..header])? {
-        let id = if wide { u64_at(&bytes, 0) } else { u32_at(&bytes, 0).filter(|&id| id != 0 && id < u32::MAX).map(u64::from) };
+    while let Some(bytes) = buf.get(at..at.saturating_add(header)) {
+        let id = if wide { u64_at(bytes, 0) } else { u32_at(bytes, 0).filter(|&id| id != 0 && id < u32::MAX).map(u64::from) };
         let Some(id) = id else { break };
-        let Some(size) = u32_at(&bytes, id_size).map(|v| v as usize) else { break };
-        let rc = u16_at(&bytes, id_size + 4);
+        let Some(size) = u32_at(bytes, id_size).map(|v| v as usize) else { break };
+        let rc = u16_at(bytes, id_size + 4);
         if size < header || (rc != Some(c12) && (wide || rc != Some(c9))) {
             break;
         }
         let Some(end) = at.checked_add(size) else { break };
-        if !read(end, &mut bytes[..trailer])? || (wide && !matches!(u32_at(&bytes, 8), Some(0 | 0x0100_0000))) {
+        let Some(bytes) = buf.get(end..end.saturating_add(trailer)) else { break };
+        if wide && !matches!(u32_at(bytes, 8), Some(0 | 0x0100_0000)) {
             break;
         }
-        let echo = u32_at(&bytes, trailer - 4);
+        let echo = u32_at(bytes, trailer - 4);
         if echo.map(|v| v as usize) != Some(size) {
             break;
         }
-        if out.len() == max_frames {
-            return Err(std::io::Error::other(format!("the partition has more than {max_frames} record frames")));
+        if out.len() == MAX_FRAMES {
+            return Err(std::io::Error::other(format!("the partition has more than {MAX_FRAMES} record frames")));
         }
         out.push(Span { start: at, end, id });
         let Some(next) = end.checked_add(trailer) else { break };
@@ -445,7 +407,7 @@ pub(crate) fn records_64(scan: &Scan<'_>, tags: &Tags, ids: &[u32], partition: u
         } else {
             None
         };
-        keep(Record { partition, offset: scan.origin + f, id, category, class_tag, owner_view, placed, bbox, refs, refs2, inside });
+        keep(Record { partition, offset: f, id, category, class_tag, owner_view, placed, bbox, refs, refs2, inside });
     }
 }
 
@@ -482,7 +444,7 @@ pub(crate) fn records_32(scan: &Scan<'_>, tags: &Tags, ids: &[u32], partition: u
         let owner_view = u32_at(buf, hit - 30).filter(|&v| declared(ids, v) && refs.contains(&u64::from(v)));
         keep(Record {
             partition,
-            offset: scan.origin + id_at,
+            offset: id_at,
             id,
             category,
             class_tag: u16_at(buf, hit - CLASS_BEFORE_MARKER).unwrap_or(0),

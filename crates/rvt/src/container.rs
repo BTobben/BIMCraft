@@ -10,21 +10,25 @@
 //! hands back streams as bytes, the stored ones ([`Revit::read_stream`]) or inflated ([`Revit::inflate`],
 //! [`Revit::inflate_all`]).
 
+use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 
 use crate::error::{Error, Result};
 use crate::gzip::{self, Fail, Inflated};
-use crate::partition::{self, PartitionStats};
+use crate::partition::{self, DiskPartition, PartitionStats};
 
 /// The 8 bytes every Compound File starts with.
 const SIGNATURE: [u8; 8] = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1];
 
+// Keep both stored and inflated buffers small when deciding whether to use the disk.
+const PARTITION_MEMORY_LIMIT: usize = 64 << 20;
+
 /// The stream every Revit file has and no other Compound File is likely to.
 pub const BASIC_FILE_INFO: &str = "BasicFileInfo";
 
-/// Caps on what a file may make the reader do. A file over any of them is refused with an error that names the limit.
+/// Container and in-memory stream limits. Model partitions can also be scanned from temporary storage.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
     /// Bytes in the file.
@@ -33,14 +37,12 @@ pub struct Limits {
     pub max_streams: usize,
     /// Stored bytes of one stream, as its directory entry declares them (a stream is read whole).
     pub max_stream: u64,
-    /// Bytes one stream inflates to, over all its gzip members.
+    /// Bytes one stream inflates to when materialised in memory, over all its gzip members.
     pub max_inflated: usize,
 }
 
 impl Default for Limits {
-    /// Above anything seen in Autodesk's samples (a 6 MB file, streams of a few MB) by a wide margin, and low enough that a
-    /// hostile file cannot make a desktop run out of memory: the worst case is one stored stream and its inflated form. A
-    /// workshared model of 128 MB, a real one, inflates its one big partition to 664 MiB, so the inflated limit is 2 GiB.
+    /// Bounds whole-stream reads. Import and inventory use a smaller in-memory budget for model partitions.
     fn default() -> Self {
         Self { max_file: 2 << 30, max_streams: 1024, max_stream: 512 << 20, max_inflated: 2 << 30 }
     }
@@ -56,6 +58,7 @@ pub struct Revit {
     /// Every stream, by path without the leading slash, with the size its directory entry declares; sorted.
     streams: Vec<(String, u64)>,
     limits: Limits,
+    disk_partitions: BTreeMap<String, DiskPartition>,
 }
 
 impl std::fmt::Debug for Revit {
@@ -116,7 +119,7 @@ impl Revit {
         let file = guarded(|| cfb::OpenOptions::new().open_with(source))
             .map_err(|e| Error::Damaged(format!("the Compound File container is damaged: {e}")))?;
         let streams = list(&file, &limits)?;
-        let revit = Self { file, size, streams, limits };
+        let revit = Self { file, size, streams, limits, disk_partitions: BTreeMap::new() };
         if revit.stream_len(BASIC_FILE_INFO).is_none() {
             return Err(Error::NotRevit(format!(
                 "this is a Compound File but not a Revit one: it has no {BASIC_FILE_INFO} stream (its streams: {})",
@@ -136,21 +139,29 @@ impl Revit {
         self.streams.iter().find(|(n, _)| n == name).map(|&(_, len)| len)
     }
 
-    pub(crate) fn beyond_whole_stream_limit(&self, name: &str) -> bool {
-        self.stream_len(name).is_some_and(|size| size > self.limits.max_stream)
-    }
-
-    pub(crate) fn check_geometry_partitions(&self) -> Result<()> {
-        if let Some((name, size)) =
-            self.streams.iter().find(|(name, size)| name.starts_with("Partitions/") && *size > self.limits.max_stream)
-        {
-            return Err(Error::TooBig {
-                what: format!("geometry needs partition {name}, which is {size} stored bytes"),
-                size: *size,
-                limit: self.limits.max_stream,
-            });
+    /// Visits the same partition bytes on either side of the memory cutoff. Disk copies are reused by later passes.
+    pub(crate) fn with_partition<T>(&mut self, name: &str, visit: impl FnOnce(&[u8]) -> T) -> Result<T> {
+        if !self.disk_partitions.contains_key(name) {
+            let stored = self.stream_len(name).ok_or_else(|| Error::NoStream(name.into()))?;
+            if stored <= self.limits.max_stream.min(PARTITION_MEMORY_LIMIT as u64) {
+                let data = self.unpaged(name)?;
+                match gzip::inflate_members(&data, self.limits.max_inflated.min(PARTITION_MEMORY_LIMIT)) {
+                    Ok(inflated) => return Ok(visit(&inflated.bytes)),
+                    Err(Fail::TooMuch) => {}
+                    Err(fail) => return Err(self.failure(name, fail)),
+                }
+            }
+            let used: u64 = self.disk_partitions.values().map(DiskPartition::len).sum();
+            let remaining = partition::MAX_PARTITION_OUTPUT - used;
+            let limit = usize::try_from(remaining).unwrap_or(isize::MAX as usize).min(isize::MAX as usize);
+            match DiskPartition::new(self, name, limit)? {
+                Some(partition) => {
+                    self.disk_partitions.insert(name.into(), partition);
+                }
+                None => return Ok(visit(&[])),
+            }
         }
-        Ok(())
+        self.disk_partitions[name].with_bytes(name, visit)
     }
 
     /// A stream's bytes as stored (pages and all).

@@ -5,11 +5,11 @@ Use `bimcraft-cli info model.rvt` to see the detected release, the inventory and
 lists elements left out and geometry approximations. The checks for these releases used local projects and the
 [Autodesk Revit 2014 samples](https://help.autodesk.com/cloudhelp/2014/ENU/Revit/files/GUID-61EF2F22-3A1F-4317-B925-1E85F138BE88.htm).
 
-The basic inventory can scan partitions above the regular stored-stream cap in bounded windows. It decompresses the
-partition into a temporary file and indexes the leading record chain to retain ownership and absolute record offsets
-across window boundaries. The temporary file is discarded after the scan. Use `bimcraft-cli info model.rvt --partition
-Partitions/0` to check the gzip members directly without a temporary file. The full geometry and detailed inventory
-passes still need the contiguous partition bytes.
+The inventory and geometry passes use the same partition bytes. If the stored or inflated size exceeds 64 MiB (or a
+lower configured in-memory limit), the importer streams the partition into a temporary file and maps it read-only so
+the parser can keep using absolute offsets. Later passes reuse the temporary file, which is discarded when the reader closes. The temporary
+copies have a combined decompression budget of 16 GiB. Use `bimcraft-cli info model.rvt --partition Partitions/0` to
+check the gzip members directly without a temporary file.
 
 Use **bimcraft-cli source FILE** to inspect the Revit source records of an RVT or of the BIMCraft project saved from it.
 Each imported element is joined to its original record by its BIMCraft GUID. Instance parameter values stay with the
@@ -166,8 +166,7 @@ Moved from the root `CLAUDE.md`, word for word: the root keeps the rules and the
   A workshared (central) file up to 2023 differs in two ways the survey allows for. A record's header tag is followed by a counted
   list of 14-byte items, empty in a file that is not workshared, so `records::id_before` finds a record's id back from its category
   (14 bytes, and 14 more for each item) instead of at a fixed distance from the marker; and the element table's two id columns differ in
-  many records, an element's record carrying either, so `elem_table::parse` lists both. A real 128 MB central model inflates its one
-  partition to 664 MiB, which is why `Limits::max_inflated` is 2 GiB. Such a file imports what the importer has a reader for (its
+  many records, an element's record carrying either, so `elem_table::parse` lists both. A workshared file imports what the importer has a reader for (its
   levels, walls, floors, pipes, ducts and cable trays as runs, and its fittings, fixtures, equipment and terminals as boxes of a family of their category, `generic.rs`). A category the name table has no name for (`inventory::category_name`) is not
   guessed at: its placed elements come in as boxes too, of a family named by the category's id (`Category -2008123`), and the note
   says its category has no name here; one whose box is the box of an element of a named category is that element's companion (every
@@ -248,7 +247,7 @@ Moved from the root `CLAUDE.md`, word for word: the root keeps the rules and the
   profile turned may be an ellipse. A shape that would take its family past the triangles one family may build
   (`family::MAX_BUILT`) or past `MAX_FORMS` goes in a family of the same name numbered on (`Railings (2)`, a name no other family
   has; `generic::room`, up to `MAX_OVERFLOW` of them), and a type keeps a box only where none has room. The graphics are found in the second pass and the
-  symbols drawn read after it, each partition that holds one inflated again, and the symbols those nest in a round for each depth
+  symbols drawn read after it, reusing any temporary partition, and the symbols those nest in a round for each depth
   (`Gathered::drawn`, a `shapes::Drawing` for each element, and `Gathered::shapes`); the provenance rows say what was measured, and
   what is not read (solids standing outside both boxes Revit gives round a symbol, which its view conditions would explain, which
   come in as boxes saying why; solids outside the box round its solids alone are read where they fill the box round all it

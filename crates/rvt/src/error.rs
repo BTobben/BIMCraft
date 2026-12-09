@@ -37,7 +37,7 @@ impl fmt::Display for Error {
                 write!(f, "stream {name} does not inflate at byte {offset}: {reason}", name = stream)
             }
             Error::TooMuch { stream, limit } => {
-                write!(f, "stream {stream} inflates to more than {limit} bytes, the limit; the file is damaged or hostile")
+                write!(f, "stream {stream} exceeds its decompression budget of {limit} bytes")
             }
         }
     }

@@ -32,10 +32,9 @@ use crate::data::{
 };
 use crate::error::{Error, Result};
 use crate::names::{Latest, entries_32, entries_64};
-use crate::partition::Spool;
 use crate::records::{
-    CATEGORY_AT, CONTAINER_AT, HEADER_TAG_AFTER_ID, KIND_AT, KIND_PLACED, MARKER_AT, NO_CONTAINER, Record, Scan, Tags, TypeRecord, chain,
-    chain_32, declared, disk_chain, f64_at, id_before, no_id, records_32, records_64, types_32, types_64, u16_at, u32_at, u64_at,
+    CATEGORY_AT, CONTAINER_AT, HEADER_TAG_AFTER_ID, KIND_AT, KIND_PLACED, MARKER_AT, NO_CONTAINER, Record, Scan, Tags, TypeRecord,
+    declared, f64_at, id_before, no_id, partition_chain, records_32, records_64, types_32, types_64, u16_at, u32_at, u64_at,
 };
 use crate::types::first_name;
 
@@ -377,9 +376,7 @@ fn blocks(scan: &Scan<'_>, tags: &Tags, ids: &[u32], release: u32, found: &mut F
         while index < buf.len() && buf[index] == 0xff {
             index += 1;
         }
-        if scan.core.contains(&start)
-            && let Some(block) = block_at(buf, tags, ids, start, id_len, run_len, release)
-        {
+        if let Some(block) = block_at(buf, tags, ids, start, id_len, run_len, release) {
             found.blocks.push(block);
         }
     }
@@ -558,7 +555,6 @@ impl crate::Revit {
     /// Reads the inventory and keeps deduplicated per-element records (with `bbox_mm`, `location_mm`, `class_name`, and `level_id`)
     /// from the single `Partitions/*` stream pass.
     pub fn detailed_inventory(&mut self) -> Result<DetailedInventory> {
-        self.check_geometry_partitions()?;
         let survey = self.survey(&|_| true)?;
         let schema = self.schema()?;
         let level_ids: BTreeSet<u32> = survey.inventory.levels.iter().map(|l| l.id).collect();
@@ -670,52 +666,52 @@ impl crate::Revit {
         let mut systems = crate::systems::Scan::default();
         for (k, name) in names.iter().enumerate() {
             let number = name.rsplit('/').next().and_then(|n| n.parse::<u32>().ok()).unwrap_or(0);
-            let buf = self.inflate_all(name)?.bytes;
-            if release == 2013
-                && let Some(schema) = &schema
-            {
-                crate::source::legacy_classes(&buf, schema, ids, &mut source_classes);
-                crate::source::legacy_parameters(&buf, schema, tags, &wants.parameter_classes, ids, number, &mut source_parameters);
-            }
-            element_data(&buf, tags, wide, wanted, number, &mut data);
-            crate::data::source_data(&buf, tags, wide, &bounded, number, &mut data);
-            if wide {
-                crate::phases::scan(&buf, number, &mut phase_scan);
-            }
-            element_placements(&buf, tags, wide, &wants.placements, number, &mut placements, &mut mirrors);
-            material_names(&buf, tags, wide, ids, layouts.as_ref(), &mut materials, &mut looks);
-            category_materials(&buf, tags, release, &CATEGORY_MATERIAL_CATEGORIES, &mut styled);
-            column_nodes(&buf, columns, &mut nodes);
-            room_entries(&buf, wide, &wants.rooms, number, &mut room_names);
-            if let Some(layouts) = &layouts {
-                systems.partition(&buf, number, layouts, &wants.systems);
-                let roots = if release == 2013 {
-                    crate::graphics::roots_2013(&buf, layouts, &every)
-                } else {
-                    crate::graphics::roots(&buf, layouts, &every)
-                };
-                for (id, at) in roots {
-                    if trees.get(&id).is_none_or(|(held, ..)| *held <= number) {
-                        trees.insert(id, (number, k, at));
-                    }
-                    if wants.drawings.contains(&id) {
-                        let draws = crate::graphics::read(&buf, at, layouts).and_then(|tree| crate::shapes::drawing(&tree, layouts));
-                        drawn.offer(id, number, draws);
+            self.with_partition(name, |buf| {
+                if release == 2013
+                    && let Some(schema) = &schema
+                {
+                    crate::source::legacy_classes(&buf, schema, ids, &mut source_classes);
+                    crate::source::legacy_parameters(&buf, schema, tags, &wants.parameter_classes, ids, number, &mut source_parameters);
+                }
+                element_data(&buf, tags, wide, wanted, number, &mut data);
+                crate::data::source_data(&buf, tags, wide, &bounded, number, &mut data);
+                if wide {
+                    crate::phases::scan(&buf, number, &mut phase_scan);
+                }
+                element_placements(&buf, tags, wide, &wants.placements, number, &mut placements, &mut mirrors);
+                material_names(&buf, tags, wide, ids, layouts.as_ref(), &mut materials, &mut looks);
+                category_materials(&buf, tags, release, &CATEGORY_MATERIAL_CATEGORIES, &mut styled);
+                column_nodes(&buf, columns, &mut nodes);
+                room_entries(&buf, wide, &wants.rooms, number, &mut room_names);
+                if let Some(layouts) = &layouts {
+                    systems.partition(&buf, number, layouts, &wants.systems);
+                    let roots = if release == 2013 {
+                        crate::graphics::roots_2013(&buf, layouts, &every)
+                    } else {
+                        crate::graphics::roots(&buf, layouts, &every)
+                    };
+                    for (id, at) in roots {
+                        if trees.get(&id).is_none_or(|(held, ..)| *held <= number) {
+                            trees.insert(id, (number, k, at));
+                        }
+                        if wants.drawings.contains(&id) {
+                            let draws = crate::graphics::read(&buf, at, layouts).and_then(|tree| crate::shapes::drawing(&tree, layouts));
+                            drawn.offer(id, number, draws);
+                        }
                     }
                 }
-            }
-            let mut entries = Vec::new();
-            if wide {
-                entries_64(&buf, ids, &mut entries);
-            } else {
-                entries_32(&buf, ids, &mut entries);
-            }
-            for e in entries {
-                named.offer(e.id, number, (e.name, e.category));
-            }
+                let mut entries = Vec::new();
+                if wide {
+                    entries_64(&buf, ids, &mut entries);
+                } else {
+                    entries_32(&buf, ids, &mut entries);
+                }
+                for e in entries {
+                    named.offer(e.id, number, (e.name, e.category));
+                }
+            })?;
         }
-        // The shapes of the symbols drawn, each partition that holds one inflated again; then those the symbols read nest, a round
-        // for each depth of nesting, and the nested drawn into those nesting them.
+        // Read the shapes of the symbols drawn and the symbols they nest, one round for each depth.
         let drawn = drawn.into_values();
         let mut shapes: BTreeMap<u32, std::result::Result<crate::shapes::Shape, String>> = BTreeMap::new();
         if let Some(layouts) = &layouts {
@@ -730,11 +726,12 @@ impl crate::Revit {
                 }
                 for (k, symbols) in by_partition {
                     let Some(name) = names.get(k) else { continue };
-                    let buf = self.inflate_all(name)?.bytes;
-                    for (symbol, at) in symbols {
-                        let shape = crate::graphics::read(&buf, at, layouts).and_then(|tree| crate::shapes::shape(&tree, layouts));
-                        shapes.insert(symbol, shape);
-                    }
+                    self.with_partition(name, |buf| {
+                        for (symbol, at) in symbols {
+                            let shape = crate::graphics::read(buf, at, layouts).and_then(|tree| crate::shapes::shape(&tree, layouts));
+                            shapes.insert(symbol, shape);
+                        }
+                    })?;
                 }
                 symbols = shapes
                     .values()
@@ -842,17 +839,11 @@ impl crate::Revit {
                 blocks(&window, &tags, &ids, release, &mut found);
             };
             let marker = tags.marker();
-            if self.beyond_whole_stream_limit(&name) {
-                let context = |error| Error::Io(format!("temporary partition {name}: {error}"));
-                let mut spool = Spool::new(self, &name)?;
-                let spans = disk_chain(&mut spool.file, spool.len, &marker, wide).map_err(context)?;
-                // Two 1024-entry reference lists or the largest legacy worksharing prologue fit in 32 KiB.
-                spool.windows(32 << 10, |origin, core, bytes| scan(Scan { origin, core, bytes, spans: &spans })).map_err(context)?;
-            } else {
-                let bytes = self.inflate_all(&name)?.bytes;
-                let spans = if wide { chain(&bytes, &marker) } else { chain_32(&bytes, &marker) };
-                scan(Scan { bytes: &bytes, origin: 0, core: 0..bytes.len(), spans: &spans });
-            }
+            self.with_partition(&name, |bytes| {
+                let spans = partition_chain(bytes, &marker, wide).map_err(|error| Error::Format(format!("partition {name}: {error}")))?;
+                scan(Scan { bytes, spans: &spans });
+                Ok::<_, Error>(())
+            })??;
             records += found.records;
             owned.extend(found.owned);
             for ((category, id), (class_tag, placed)) in found.elements {

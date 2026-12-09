@@ -288,7 +288,6 @@ pub fn import_path_with_origins(path: &Path, name: &str) -> Result<(Imported, Ha
 /// The import, and what each element made was in the file.
 pub(crate) fn build(revit: &mut Revit, name: &str, fingerprint: Option<String>) -> Result<(Imported, HashMap<Id, String>), String> {
     let e = |e: crate::Error| e.to_string();
-    revit.check_geometry_partitions().map_err(e)?;
     let survey = revit.survey(&|c| CATEGORIES.contains(&c) || generic::reads(c)).map_err(e)?;
     let title = revit.document_atom().ok().flatten().and_then(|a| a.title).filter(|t| !t.trim().is_empty());
     let mut m = Model::new(&clip(title.as_deref().unwrap_or(name)));

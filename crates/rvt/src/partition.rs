@@ -1,51 +1,46 @@
 //! Stream a partition a gzip member at a time, keeping the stored page layout described by `gzip`.
-use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
-use std::ops::Range;
 
-use flate2::{Crc, bufread::DeflateDecoder};
+use flate2::{CrcReader, bufread::DeflateDecoder};
+use mmap_io::MemoryMappedFile;
 
 use crate::error::{Error, Result};
 use crate::gzip::{MAGIC, PAGE_PAYLOAD, PAGE_STORED};
 
 // CFB starts each read by walking the sector chain. Fetch many pages per read.
 const STORED_BUFFER: usize = 8 << 20;
-const MEMBER_OUTPUT: usize = 16 << 20;
+const MEMBER_MEMORY: usize = 16 << 20;
 const HEADER_BYTES: u64 = 256 << 10;
 pub const MAX_PARTITION_OUTPUT: u64 = 16 << 30;
 
-const WINDOW_BYTES: usize = 8 << 20;
-
-/// A temporary partition kept on disk for passes that need to revisit bytes in it.
-pub(crate) struct Spool {
-    pub file: File,
-    pub len: usize,
+/// An immutable temporary partition shared by the inventory and geometry passes.
+pub(crate) struct DiskPartition {
+    mapping: MemoryMappedFile,
+    // Drop the mapping before deleting the file on Windows.
+    _file: tempfile::TempPath,
 }
 
-impl Spool {
-    pub(crate) fn new(revit: &mut crate::Revit, name: &str) -> Result<Self> {
+impl DiskPartition {
+    pub(crate) fn new(revit: &mut crate::Revit, name: &str, limit: usize) -> Result<Option<Self>> {
         let context = |error| Error::Io(format!("temporary partition {name}: {error}"));
-        let mut file = tempfile::tempfile().map_err(context)?;
-        let limit = usize::try_from(MAX_PARTITION_OUTPUT).unwrap_or(usize::MAX);
-        let mut writer = BufWriter::with_capacity(1 << 20, &mut file);
+        let mut writer = BufWriter::with_capacity(1 << 20, tempfile::NamedTempFile::new().map_err(context)?);
         let len = revit.copy_partition(name, &mut writer, limit)?.bytes;
-        writer.flush().map_err(context)?;
-        drop(writer);
-        Ok(Self { file, len })
+        let file = writer.into_inner().map_err(|error| context(error.into_error()))?.into_temp_path();
+        if len == 0 {
+            return Ok(None);
+        }
+        // Only this reader owns the temporary file, and all writers are closed before mapping it.
+        let mapping = MemoryMappedFile::open_ro(&file).map_err(|error| Error::Io(format!("temporary partition {name}: {error}")))?;
+        Ok(Some(Self { mapping, _file: file }))
     }
 
-    /// Reads each window with context on both sides. A search owns anchors in `core` only.
-    pub(crate) fn windows(&mut self, context: usize, mut visit: impl FnMut(usize, Range<usize>, &[u8])) -> io::Result<()> {
-        let mut bytes = vec![0; WINDOW_BYTES + 2 * context];
-        for start in (0..self.len).step_by(WINDOW_BYTES) {
-            let end = (start + WINDOW_BYTES).min(self.len);
-            let from = start.saturating_sub(context);
-            let to = end.saturating_add(context).min(self.len);
-            self.file.seek(SeekFrom::Start(from as u64))?;
-            self.file.read_exact(&mut bytes[..to - from])?;
-            visit(from, start - from..end - from, &bytes[..to - from]);
-        }
-        Ok(())
+    pub(crate) fn len(&self) -> u64 {
+        self.mapping.len()
+    }
+
+    pub(crate) fn with_bytes<T>(&self, name: &str, visit: impl FnOnce(&[u8]) -> T) -> Result<T> {
+        let bytes = self.mapping.as_slice(0, self.len()).map_err(|error| Error::Io(format!("temporary partition {name}: {error}")))?;
+        Ok(visit(&bytes))
     }
 }
 
@@ -67,22 +62,19 @@ pub(crate) fn copy_stream(
     let mut reader = BufReader::with_capacity(PAGE_PAYLOAD, Pages::new(stream, stored));
     let mut stats = PartitionStats::default();
     let mut last = None;
-    let mut member = Vec::new();
+    // Keep an incomplete member separate, so corrupt deflate data never reaches the output.
+    let mut member = tempfile::spooled_tempfile(MEMBER_MEMORY);
     let io = |error| Error::Io(format!("stream {name}: {error}"));
     while let Some(at) = find_magic(&mut reader).map_err(io)? {
-        member.clear();
         let remaining = limit.saturating_sub(stats.bytes);
-        let room = remaining.min(MEMBER_OUTPUT);
-        match inflate_member(&mut reader, &mut member, room) {
-            Ok(_) if member.len() > room && remaining > MEMBER_OUTPUT => {
-                return Err(Error::Format(format!("stream {name}: gzip member at byte {at} exceeds {MEMBER_OUTPUT} inflated bytes")));
-            }
-            Ok(_) if member.len() > room => {
+        match inflate_member(&mut reader, &mut member, remaining) {
+            Ok((bytes, _)) if bytes > remaining as u64 => {
                 return Err(Error::TooMuch { stream: name.into(), limit });
             }
-            Ok(trailer) => {
-                output.write_all(&member).map_err(io)?;
-                stats.bytes += member.len();
+            Ok((bytes, trailer)) => {
+                member.rewind().map_err(io)?;
+                io::copy(&mut member, output).map_err(io)?;
+                stats.bytes += bytes as usize;
                 stats.members += 1;
                 stats.trailers_ok += usize::from(trailer);
             }
@@ -94,6 +86,12 @@ pub(crate) fn copy_stream(
                 reader.seek(SeekFrom::Start(at + 1)).map_err(io)?;
             }
             Err(error) => return Err(io(error)),
+        }
+        if member.is_rolled() {
+            member = tempfile::spooled_tempfile(MEMBER_MEMORY);
+        } else {
+            member.rewind().map_err(io)?;
+            member.set_len(0).map_err(io)?;
         }
     }
     if stats.members == 0 { Err(last.unwrap_or_else(|| Error::NoGzip(name.into()))) } else { Ok(stats) }
@@ -199,27 +197,27 @@ fn find_magic(reader: &mut (impl BufRead + Seek)) -> io::Result<Option<u64>> {
     }
 }
 
-fn inflate_member(reader: &mut (impl BufRead + Seek), bytes: &mut Vec<u8>, limit: usize) -> io::Result<bool> {
+fn inflate_member(reader: &mut (impl BufRead + Seek), member: &mut impl Write, limit: usize) -> io::Result<(u64, bool)> {
     read_header(reader)?;
-    DeflateDecoder::new(&mut *reader).take(limit as u64 + 1).read_to_end(bytes)?;
-    if bytes.len() > limit {
-        return Ok(false);
+    let mut decoded = CrcReader::new(DeflateDecoder::new(&mut *reader)).take((limit as u64).saturating_add(1));
+    let bytes = io::copy(&mut decoded, member)?;
+    if bytes > limit as u64 {
+        return Ok((bytes, false));
     }
+    let crc = decoded.into_inner().crc().sum();
     let end = reader.stream_position()?;
     let mut trailer = [0; 8];
     match reader.read_exact(&mut trailer) {
         Ok(()) => {
-            let mut crc = Crc::new();
-            crc.update(bytes);
-            if trailer[..4] == crc.sum().to_le_bytes() && trailer[4..] == (bytes.len() as u32).to_le_bytes() {
-                return Ok(true);
+            if trailer[..4] == crc.to_le_bytes() && trailer[4..] == (bytes as u32).to_le_bytes() {
+                return Ok((bytes, true));
             }
         }
         Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {}
         Err(error) => return Err(error),
     }
     reader.seek(SeekFrom::Start(end))?;
-    Ok(false)
+    Ok((bytes, false))
 }
 
 fn read_header(reader: &mut impl BufRead) -> io::Result<()> {
